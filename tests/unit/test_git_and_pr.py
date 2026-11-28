@@ -1640,39 +1640,30 @@ class TestWindowsJobObjectVerification:
         h1.value = 1
         h3 = MagicMock()
         h3.value = 3
-        with patch.object(
-            runner, "_wait_for_process", side_effect=ProcessTimeoutError("Timed out")
-        ):
-            with patch.object(
+        with (
+            patch.object(runner, "_wait_for_process", side_effect=ProcessTimeoutError("Timed out")),
+            patch.object(
                 runner,
                 "_cleanup_on_error",
                 side_effect=ProcessContainmentError("Containment failed during cleanup"),
-            ):
-                with patch.object(runner, "_create_job_object", return_value=111):
-                    with patch.object(runner, "_create_pipes", return_value=(h1, 2, h3, 4, 5)):
-                        with patch.object(
-                            runner, "_create_handle_list_attribute", return_value=(1, None)
-                        ):
-                            with patch(
-                                "app.services.git_service.kernel32.CreateProcessW", return_value=1
-                            ):
-                                with patch(
-                                    "app.services.git_service.kernel32.AssignProcessToJobObject",
-                                    return_value=1,
-                                ):
-                                    with patch(
-                                        "app.services.git_service.kernel32.ResumeThread",
-                                        return_value=1,
-                                    ):
-                                        with pytest.raises(ProcessContainmentError) as exc_info:
-                                            await runner.run(
-                                                [sys.executable, "-c", "pass"],
-                                                cwd=tmp_path,
-                                                timeout=0.1,
-                                            )
-                                        assert isinstance(
-                                            exc_info.value.__cause__, ProcessTimeoutError
-                                        )
+            ),
+            patch.object(runner, "_create_job_object", return_value=111),
+            patch.object(runner, "_create_pipes", return_value=(h1, 2, h3, 4, 5)),
+            patch.object(runner, "_create_handle_list_attribute", return_value=(1, None)),
+            patch.object(runner, "_close_handle"),
+            patch.object(BoundedStreamDrainer, "drain_handle_sync"),
+            patch("app.services.git_service.kernel32.CreateProcessW", return_value=1),
+            patch("app.services.git_service.kernel32.AssignProcessToJobObject", return_value=1),
+            patch("app.services.git_service.kernel32.ResumeThread", return_value=1),
+            patch("app.services.git_service.kernel32.DeleteProcThreadAttributeList"),
+        ):
+            with pytest.raises(ProcessContainmentError) as exc_info:
+                await runner.run(
+                    [sys.executable, "-c", "pass"],
+                    cwd=tmp_path,
+                    timeout=0.1,
+                )
+            assert isinstance(exc_info.value.__cause__, ProcessTimeoutError)
 
 
 class TestWindowsAttributeListAllocationHardening:
@@ -1751,3 +1742,55 @@ class TestWindowsAttributeListAllocationHardening:
                     runner._create_handle_list_attribute([1, 2, 3])
 
         assert len(deleted_ptrs) == 1, "DeleteProcThreadAttributeList must be called on failure"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    def test_handle_list_backing_array_kept_alive_until_deleted(self) -> None:
+        """
+        _create_handle_list_attribute must return backing buffers (including the HANDLE array)
+        so GC cannot free UpdateProcThreadAttribute's lpValue before DeleteProcThreadAttributeList.
+        """
+        import gc
+
+        from app.services.git_service import kernel32  # type: ignore[attr-defined]
+
+        runner = WindowsJobRunner()
+        h1 = kernel32.GetCurrentProcess()
+        h2 = kernel32.GetCurrentProcess()
+        h3 = kernel32.GetCurrentProcess()
+
+        lp_attr, backing_buffers = runner._create_handle_list_attribute([h1, h2, h3])
+        try:
+            gc.collect()
+            assert isinstance(backing_buffers, tuple)
+            assert len(backing_buffers) == 2
+            # Both the attribute list buffer and the HANDLE array must remain referenced
+            assert ctypes.sizeof(backing_buffers[1]) == 3 * ctypes.sizeof(ctypes.c_void_p)
+        finally:
+            kernel32.DeleteProcThreadAttributeList(lp_attr)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    async def test_windows_runner_does_not_corrupt_subsequent_subprocesses(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Running WindowsJobRunner must not corrupt process handles or prevent subsequent
+        asyncio.create_subprocess_exec calls from spawning cleanly.
+        """
+        runner = WindowsJobRunner()
+        res = await runner.run(
+            [sys.executable, "-c", "print('ok')"],
+            cwd=tmp_path,
+        )
+        assert res.exit_code == 0
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "print('after_runner_ok')",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, f"Subsequent subprocess failed: {stderr.decode()}"
+        assert b"after_runner_ok" in stdout

@@ -636,8 +636,8 @@ class WindowsJobRunner:
         """
         Allocate and configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST to restrict
         handle inheritance strictly to the specified handles.
-        Returns (lp_attr_list, attr_buf). Caller must ensure
-        DeleteProcThreadAttributeList is called on success.
+        Returns (lp_attr_list, backing_buffers). Caller must keep backing_buffers
+        alive until after DeleteProcThreadAttributeList is called.
         """
         size = ctypes.c_size_t(0)
         # Sizing call: lpAttributeList=None returns FALSE, size populated
@@ -678,7 +678,7 @@ class WindowsJobRunner:
                 err = kernel32.GetLastError()
                 raise ProcessRunnerError(f"UpdateProcThreadAttribute failed with error {err}")
 
-            return lp_attr_list, attr_buf
+            return lp_attr_list, (attr_buf, handle_array)
         except Exception:
             if initialized and lp_attr_list:
                 try:
