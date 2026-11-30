@@ -10,13 +10,13 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from sqlalchemy import Select, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.adapters.github import GitHubClient, get_github_client
+from app.adapters.github import GitHubClient
 from app.api.schemas import (
     ApprovePlanRequest,
     ArtifactResponse,
@@ -28,6 +28,7 @@ from app.api.schemas import (
     UpdateJobStatusRequest,
 )
 from app.core.auth import get_current_api_key
+from app.core.config import get_settings
 from app.db.models import Job, JobStatus
 from app.db.session import AsyncSessionLocal, get_db
 from app.orchestrator.state_machine import (
@@ -60,14 +61,39 @@ router = APIRouter(
 )
 
 
+def get_app_github_client(request: Request) -> GitHubClient:
+    """
+    FastAPI dependency returning the application-scoped GitHubClient from app.state.
+    Lazily initializes and caches on app.state if lifespan has not run (e.g. ASGITransport).
+    """
+    client: GitHubClient | None = getattr(request.app.state, "github_client", None)
+    if client is None:
+        settings = get_settings()
+        client = GitHubClient(
+            token=settings.github_token,
+            base_url=settings.github_api_base_url,
+            timeout=settings.github_timeout_seconds,
+        )
+        request.app.state.github_client = client
+    return client
+
+
 def get_orchestrator(
-    github_client: GitHubClient = Depends(get_github_client),
+    request: Request,
+    github_client: GitHubClient = Depends(get_app_github_client),
 ) -> JobOrchestrator:
-    """FastAPI dependency for JobOrchestrator."""
-    return JobOrchestrator(
-        session_factory=AsyncSessionLocal,
-        github_client=github_client,
-    )
+    """
+    FastAPI dependency returning the application-scoped JobOrchestrator from app.state.
+    Preserves _active_tasks across requests and keeps GitHubClient open for background tasks.
+    """
+    orchestrator: JobOrchestrator | None = getattr(request.app.state, "orchestrator", None)
+    if orchestrator is None:
+        orchestrator = JobOrchestrator(
+            session_factory=AsyncSessionLocal,
+            github_client=github_client,
+        )
+        request.app.state.orchestrator = orchestrator
+    return orchestrator
 
 
 def _job_detail_query(job_id: int) -> Select[Job]:
@@ -471,7 +497,7 @@ async def approve_plan(
 async def ingest_job(
     payload: CreateJobRequest,
     db: AsyncSession = Depends(get_db),
-    github_client: GitHubClient = Depends(get_github_client),
+    github_client: GitHubClient = Depends(get_app_github_client),
     orchestrator: JobOrchestrator = Depends(get_orchestrator),
 ) -> JobDetailResponse:
     """Ingest issue directly from GitHub API and queue background planning."""

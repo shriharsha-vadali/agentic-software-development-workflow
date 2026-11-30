@@ -166,3 +166,61 @@ class TestApplicationMetadata:
         mock_init = mocker.patch("app.main.init_db", new_callable=AsyncMock)
         _ = create_app()
         mock_init.assert_not_called()
+
+    async def test_lifespan_initializes_and_cleans_up_app_scoped_clients(
+        self, mocker, tmp_path: Path
+    ) -> None:
+        """
+        Lifespan attaches GitHubClient and JobOrchestrator to app.state, keeps the HTTP
+        client open during app lifetime, cancels active tasks on shutdown, and closes clients.
+        """
+        import asyncio
+
+        mocker.patch("app.main.init_db", new_callable=AsyncMock)
+        mock_dispose = mocker.patch("app.main.dispose_db", new_callable=AsyncMock)
+
+        test_app = create_app()
+        started_flag = asyncio.Event()
+        cancelled_flag = asyncio.Event()
+
+        async def slow_task() -> None:
+            started_flag.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled_flag.set()
+                raise
+
+        async with lifespan(test_app):
+            gh_client = test_app.state.github_client
+            orchestrator = test_app.state.orchestrator
+            assert gh_client is not None
+            assert orchestrator is not None
+            assert orchestrator.github_client is gh_client
+            assert gh_client._client is not None
+            assert not gh_client._client.is_closed
+
+            # Register an active background task to verify shutdown cleanup
+            task = asyncio.create_task(slow_task())
+            orchestrator._active_tasks[999] = task
+            await started_flag.wait()
+
+        # After shutdown: active task cancelled, GitHubClient closed, state cleared, DB disposed
+        assert cancelled_flag.is_set()
+        assert task.cancelled() or task.done()
+        assert gh_client._client is None
+        assert test_app.state.orchestrator is None
+        assert test_app.state.github_client is None
+        mock_dispose.assert_awaited_once()
+
+    async def test_separate_app_instances_have_isolated_state(self, mocker) -> None:
+        """Two create_app() instances must not share global mutable orchestrator/client state."""
+        mocker.patch("app.main.init_db", new_callable=AsyncMock)
+        mocker.patch("app.main.dispose_db", new_callable=AsyncMock)
+
+        app_a = create_app()
+        app_b = create_app()
+
+        async with lifespan(app_a), lifespan(app_b):
+            assert app_a.state.orchestrator is not app_b.state.orchestrator
+            assert app_a.state.github_client is not app_b.state.github_client

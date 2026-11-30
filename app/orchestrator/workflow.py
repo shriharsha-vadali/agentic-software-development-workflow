@@ -381,6 +381,10 @@ class JobOrchestrator:
             task = self._active_tasks.pop(job_id, None)
             if task and not task.done():
                 task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
                 logger.info("Cancelled running background task for Job %d", job_id)
 
             JobStateMachine.transition(
@@ -425,3 +429,13 @@ class JobOrchestrator:
                 logger.info("Recovered %d interrupted jobs on startup.", recovered_count)
 
         return recovered_count
+
+    async def shutdown(self) -> None:
+        """Cancel and await all active background tasks during application shutdown."""
+        tasks = list(self._active_tasks.values())
+        self._active_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

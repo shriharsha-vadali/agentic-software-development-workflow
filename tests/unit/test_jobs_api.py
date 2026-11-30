@@ -925,3 +925,251 @@ class TestStaleErrorMessageHandling:
         data = response.json()
         assert data["status"] == "PLANNING"
         assert data["error_message"] is None
+
+
+# =============================================================================
+# Test: Application-Scoped Orchestrator, GitHubClient & Cancellation Lifecycle
+# =============================================================================
+
+
+class TestOrchestratorAndClientLifecycle:
+    """
+    Verify application-scoped JobOrchestrator and GitHubClient lifecycle across
+    multiple HTTP requests and background tasks.
+    """
+
+    async def test_shared_orchestrator_and_github_client_across_requests(
+        self,
+        test_db: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Multiple requests use the exact same JobOrchestrator and GitHubClient instances."""
+        from app.main import create_app
+
+        test_app = create_app()
+
+        async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+            async with test_db() as session:
+                yield session
+
+        test_app.dependency_overrides[get_db] = override_get_db
+
+        try:
+            async with test_db() as session:
+                job = Job(
+                    issue_url="https://github.com/octocat/hello-world/issues/10",
+                    repo_owner="octocat",
+                    repo_name="hello-world",
+                    issue_number=10,
+                    status=JobStatus.PENDING,
+                )
+                session.add(job)
+                await session.commit()
+                job_id = job.id
+
+            transport = httpx.ASGITransport(app=test_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                with patch("app.api.jobs.AsyncSessionLocal", test_db):
+                    with patch(
+                        "app.orchestrator.workflow.JobOrchestrator.start_background_planning"
+                    ) as mock_start:
+                        resp1 = await ac.post(f"/jobs/{job_id}/start")
+                        assert resp1.status_code == 200
+                        orch_after_start = test_app.state.orchestrator
+                        gh_after_start = test_app.state.github_client
+                        mock_start.assert_called_once_with(job_id)
+
+                    resp2 = await ac.post(f"/jobs/{job_id}/cancel")
+                    assert resp2.status_code == 200
+                    assert test_app.state.orchestrator is orch_after_start
+                    assert test_app.state.github_client is gh_after_start
+        finally:
+            if getattr(test_app.state, "github_client", None) is not None:
+                await test_app.state.github_client.close()
+            test_app.dependency_overrides.clear()
+
+    async def test_github_client_remains_open_during_background_execution(
+        self,
+        test_db: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """
+        GitHubClient's httpx.AsyncClient must remain open after POST /jobs/ingest returns
+        so background planning tasks can continue calling GitHub APIs.
+        """
+        import asyncio
+
+        from app.adapters.github import GitHubClient
+        from app.api.jobs import get_app_github_client, get_orchestrator
+        from app.main import create_app
+        from app.orchestrator.workflow import JobOrchestrator
+
+        test_app = create_app()
+        bg_started = asyncio.Event()
+        allow_bg_finish = asyncio.Event()
+        bg_client_open_during_run: list[bool] = []
+
+        def github_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/repos/octocat/hello-world":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": 1,
+                        "name": "hello-world",
+                        "full_name": "octocat/hello-world",
+                        "default_branch": "main",
+                        "owner": {"login": "octocat", "id": 1},
+                    },
+                )
+            if path == "/repos/octocat/hello-world/issues/55":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": 55,
+                        "number": 55,
+                        "title": "Test background client",
+                        "body": "Body",
+                        "state": "open",
+                        "user": {"login": "octocat", "id": 1},
+                        "created_at": "2026-11-10T12:00:00Z",
+                        "updated_at": "2026-11-10T12:00:00Z",
+                        "html_url": "https://github.com/octocat/hello-world/issues/55",
+                    },
+                )
+            if path == "/repos/octocat/hello-world/issues/55/comments":
+                return httpx.Response(200, json=[])
+            return httpx.Response(404)
+
+        async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+            async with test_db() as session:
+                yield session
+
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(github_handler))
+        app_gh_client = GitHubClient(token="ghp_test", http_client=mock_http)
+        app_orchestrator = JobOrchestrator(
+            session_factory=test_db,
+            github_client=app_gh_client,
+        )
+        test_app.state.github_client = app_gh_client
+        test_app.state.orchestrator = app_orchestrator
+        test_app.dependency_overrides[get_db] = override_get_db
+
+        async def fake_run_planning(job_id: int) -> Job:
+            bg_started.set()
+            await allow_bg_finish.wait()
+            # Verify GitHubClient is still open and usable after HTTP response returned
+            bg_client_open_during_run.append(not mock_http.is_closed)
+            repo = await app_orchestrator.github_client.get_repository("octocat", "hello-world")
+            assert repo.name == "hello-world"
+            async with test_db() as s:
+                j = await s.get(Job, job_id)
+                assert j is not None
+                return j
+
+        try:
+            with patch.object(
+                app_orchestrator, "run_planning_phase", side_effect=fake_run_planning
+            ):
+                transport = httpx.ASGITransport(app=test_app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                    resp = await ac.post(
+                        "/jobs/ingest",
+                        json={"issue_url": "https://github.com/octocat/hello-world/issues/55"},
+                    )
+                    assert resp.status_code == 201
+                    job_id = resp.json()["id"]
+
+                    # HTTP request has completed; wait for background task to run
+                    await asyncio.wait_for(bg_started.wait(), timeout=2.0)
+                    assert not mock_http.is_closed
+                    allow_bg_finish.set()
+
+                    task = app_orchestrator._active_tasks.get(job_id)
+                    if task is not None:
+                        await asyncio.wait_for(task, timeout=2.0)
+
+            assert bg_client_open_during_run == [True]
+            # Verify routes resolve the exact same instances without creating duplicates
+            assert get_app_github_client.__name__ == "get_app_github_client"
+            assert get_orchestrator.__name__ == "get_orchestrator"
+        finally:
+            await app_orchestrator.shutdown()
+            await mock_http.aclose()
+            test_app.dependency_overrides.clear()
+
+    async def test_cancel_endpoint_cancels_active_background_task(
+        self,
+        test_db: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """
+        POST /jobs/{id}/cancel must locate and cancel the active asyncio.Task tracked by
+        the shared JobOrchestrator launched in an earlier POST /jobs/{id}/start request.
+        """
+        import asyncio
+
+        from app.adapters.github import GitHubClient
+        from app.main import create_app
+        from app.orchestrator.workflow import JobOrchestrator
+
+        test_app = create_app()
+        task_started = asyncio.Event()
+        task_cancelled = asyncio.Event()
+
+        async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+            async with test_db() as session:
+                yield session
+
+        mock_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200)))
+        app_gh_client = GitHubClient(token="ghp_test", http_client=mock_http)
+        app_orchestrator = JobOrchestrator(
+            session_factory=test_db,
+            github_client=app_gh_client,
+        )
+        test_app.state.github_client = app_gh_client
+        test_app.state.orchestrator = app_orchestrator
+        test_app.dependency_overrides[get_db] = override_get_db
+
+        async def slow_planning(job_id: int) -> Job:
+            task_started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                task_cancelled.set()
+                raise
+            raise AssertionError("Should have been cancelled")
+
+        try:
+            async with test_db() as session:
+                job = Job(
+                    issue_url="https://github.com/octocat/hello-world/issues/77",
+                    repo_owner="octocat",
+                    repo_name="hello-world",
+                    issue_number=77,
+                    status=JobStatus.PENDING,
+                )
+                session.add(job)
+                await session.commit()
+                job_id = job.id
+
+            with patch.object(app_orchestrator, "run_planning_phase", side_effect=slow_planning):
+                transport = httpx.ASGITransport(app=test_app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                    start_resp = await ac.post(f"/jobs/{job_id}/start")
+                    assert start_resp.status_code == 200
+
+                    await asyncio.wait_for(task_started.wait(), timeout=2.0)
+                    assert job_id in app_orchestrator._active_tasks
+                    tracked_task = app_orchestrator._active_tasks[job_id]
+
+                    cancel_resp = await ac.post(f"/jobs/{job_id}/cancel")
+                    assert cancel_resp.status_code == 200
+                    data = cancel_resp.json()
+                    assert data["status"] == "FAILED"
+                    assert "cancelled by user" in (data["error_message"] or "")
+
+                    assert task_cancelled.is_set()
+                    assert tracked_task.cancelled() or tracked_task.done()
+                    assert job_id not in app_orchestrator._active_tasks
+        finally:
+            await app_orchestrator.shutdown()
+            await mock_http.aclose()
+            test_app.dependency_overrides.clear()

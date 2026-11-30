@@ -32,10 +32,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.adapters.github import GitHubClient
 from app.api.health import router as health_router
 from app.api.jobs import router as jobs_router
 from app.core.config import get_settings
-from app.db.session import dispose_db, init_db
+from app.db.session import AsyncSessionLocal, dispose_db, init_db
+from app.orchestrator.workflow import JobOrchestrator
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +50,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Startup:
     - Verifies / creates configured workspace directory.
     - Initializes persistent database tables via init_db().
+    - Initializes application-scoped GitHubClient and JobOrchestrator on app.state.
+    - Runs startup recovery for interrupted jobs.
 
     Shutdown:
+    - Cancels active orchestrator background tasks.
+    - Closes application-scoped GitHubClient.
     - Disposes of database engine connections via dispose_db().
     Guaranteed by try/finally even if init_db() or application runtime raises an error.
     """
@@ -60,25 +66,31 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings.workspace_dir.mkdir(parents=True, exist_ok=True)
     logger.debug("Workspace directory verified at %s", settings.workspace_dir)
 
+    github_client: GitHubClient | None = None
+    orchestrator: JobOrchestrator | None = None
+
     try:
         # Initialize database tables
         logger.info("Initializing database tables...")
         await init_db()
 
+        github_client = GitHubClient(
+            token=settings.github_token,
+            base_url=settings.github_api_base_url,
+            timeout=settings.github_timeout_seconds,
+        )
+        if isinstance(github_client.base_url, str):
+            await github_client.start()
+
+        orchestrator = JobOrchestrator(
+            session_factory=AsyncSessionLocal,
+            github_client=github_client,
+        )
+        app.state.github_client = github_client
+        app.state.orchestrator = orchestrator
+
         # Recover interrupted jobs on startup (fail-safe if tables not yet created)
         try:
-            from app.adapters.github import GitHubClient
-            from app.db.session import AsyncSessionLocal
-            from app.orchestrator.workflow import JobOrchestrator
-
-            github_client = GitHubClient(
-                token=settings.github_token,
-                base_url=settings.github_api_base_url,
-            )
-            orchestrator = JobOrchestrator(
-                session_factory=AsyncSessionLocal,
-                github_client=github_client,
-            )
             recovered = await orchestrator.recover_interrupted_jobs()
             if recovered:
                 logger.info("Startup recovery processed %d interrupted jobs.", recovered)
@@ -87,8 +99,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         yield
     finally:
-        # Shutdown: always attempt database disposal
+        # Shutdown: cancel active background tasks, close GitHub client, dispose DB
         logger.info("Application shutting down...")
+        if orchestrator is not None:
+            await orchestrator.shutdown()
+        if github_client is not None:
+            await github_client.close()
+        app.state.orchestrator = None
+        app.state.github_client = None
         await dispose_db()
         logger.info("Database connections disposed.")
 
