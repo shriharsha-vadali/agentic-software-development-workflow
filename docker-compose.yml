@@ -1,0 +1,94 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agentic}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentic_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-agentic_workflow}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentic} -d ${POSTGRES_DB:-agentic_workflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agentic}:${POSTGRES_PASSWORD:-agentic_dev_pass}@postgres:5432/${POSTGRES_DB:-agentic_workflow}
+      TASK_QUEUE_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-placeholder_token}
+      LLM_API_KEY: ${LLM_API_KEY:-placeholder_key}
+      WORKSPACE_DIR: /app/workspaces
+      EXECUTION_BACKEND: ${EXECUTION_BACKEND:-local_subprocess}
+      ALLOW_HOST_EXECUTION: ${ALLOW_HOST_EXECUTION:-false}
+    ports:
+      - "8000:8000"
+    volumes:
+      - workspaces:/app/workspaces
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.orchestrator.worker"]
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agentic}:${POSTGRES_PASSWORD:-agentic_dev_pass}@postgres:5432/${POSTGRES_DB:-agentic_workflow}
+      TASK_QUEUE_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-placeholder_token}
+      LLM_API_KEY: ${LLM_API_KEY:-placeholder_key}
+      WORKSPACE_DIR: /app/workspaces
+      EXECUTION_BACKEND: ${EXECUTION_BACKEND:-local_subprocess}
+      ALLOW_HOST_EXECUTION: ${ALLOW_HOST_EXECUTION:-false}
+    volumes:
+      - workspaces:/app/workspaces
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+          cpus: "2.0"
+
+volumes:
+  pgdata:
+  redisdata:
+  workspaces:

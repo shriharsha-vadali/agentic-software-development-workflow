@@ -39,6 +39,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -191,7 +192,7 @@ class Job(Base):
         comment="GitHub issue number, parsed from issue_url.",
     )
 
-    # --- Agent workspace -----------------------------------------------------
+    # --- Agent workspace & Git bindings --------------------------------------
     workspace_path: Mapped[str | None] = mapped_column(
         String(4096),
         nullable=True,
@@ -201,13 +202,76 @@ class Job(Base):
             "NULL until the clone step completes successfully."
         ),
     )
+    base_branch: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
+        comment="Resolved default/base branch name of the cloned repository.",
+    )
+    base_commit_sha: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        comment="Base commit SHA of the cloned repository at planning time.",
+    )
+    feature_branch: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
+        comment="Dedicated feature branch created for this job's changes.",
+    )
+    head_commit_sha: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        comment="Committed/pushed feature branch HEAD SHA.",
+    )
+    approved_diff_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        comment="SHA-256 hash of the diff bound to PR authorization.",
+    )
 
-    # --- State machine -------------------------------------------------------
+    # --- State machine & optimistic concurrency ------------------------------
     status: Mapped[JobStatus] = mapped_column(
         SAEnum(JobStatus, name="job_status_enum", values_callable=lambda e: [m.value for m in e]),
         nullable=False,
         default=JobStatus.PENDING,
         comment="Current position in the agent state machine.",
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+        comment="Optimistic concurrency control version counter.",
+    )
+    execution_generation: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="Monotonic fencing token counter incremented on each lease acquisition.",
+    )
+    cancellation_requested: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+        comment="Durable cross-worker cancellation flag.",
+    )
+    cancellation_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+        comment="Reason recorded when job cancellation was requested.",
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+        default=None,
+        comment="Timestamp when cancellation was requested.",
     )
 
     # --- Error tracking ------------------------------------------------------
@@ -246,6 +310,7 @@ class Job(Base):
             issue_number,
             unique=True,
             sqlite_where=status.not_in([JobStatus.COMPLETED, JobStatus.FAILED]),
+            postgresql_where=status.not_in([JobStatus.COMPLETED, JobStatus.FAILED]),
         ),
     )
 
@@ -357,6 +422,37 @@ class Plan(Base):
             "Passed back to the LLM as context when regenerating the plan."
         ),
     )
+    revision: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+        comment="Monotonic plan revision counter.",
+    )
+    content_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        comment="SHA-256 hash of canonical plan content.",
+    )
+    approved_plan_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        comment="SHA-256 hash of the plan content at the moment of human approval.",
+    )
+    approved_base_commit_sha: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+        comment="Repository base commit SHA bound to this plan approval.",
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+        default=None,
+        comment="Timestamp when the plan was approved.",
+    )
 
     # --- Timestamps ----------------------------------------------------------
     created_at: Mapped[datetime] = mapped_column(
@@ -462,3 +558,153 @@ class Artifact(Base):
 
     def __repr__(self) -> str:
         return f"<Artifact id={self.id} job_id={self.job_id} type={self.artifact_type!r}>"
+
+
+# =============================================================================
+# IdempotencyRecord — persistent Idempotency-Key store
+# =============================================================================
+
+
+class IdempotencyRecord(Base):
+    """Stores idempotency keys, payload fingerprints, and cached responses."""
+
+    __tablename__ = "idempotency_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    caller_scope: Mapped[str] = mapped_column(String(128), nullable=False)
+    operation: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="in_progress")
+    response_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    response_body: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "uq_idempotency_scope_op_key",
+            caller_scope,
+            operation,
+            idempotency_key,
+            unique=True,
+        ),
+    )
+
+
+# =============================================================================
+# Phase 2 Orchestration Models (Outbox, Leases, Heartbeats, Dead-Letter)
+# =============================================================================
+
+
+class TaskDispatch(Base):
+    """Persistent transactional outbox and task execution record."""
+
+    __tablename__ = "task_dispatches"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    stage: Mapped[str] = mapped_column(String(50), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+    outbox_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending", index=True
+    )
+    publish_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_publish_error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+
+    task_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="queued", index=True
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    error_classification: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, default=None
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TaskLease(Base):
+    """Execution ownership lease and fencing token for distributed workers."""
+
+    __tablename__ = "task_leases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("task_dispatches.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    worker_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    stage: Mapped[str] = mapped_column(String(50), nullable=False)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class WorkerHeartbeat(Base):
+    """Persistent liveness and load record for active worker processes."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    hostname: Mapped[str] = mapped_column(String(255), nullable=False)
+    pid: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    active_tasks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+
+class DeadLetterTask(Base):
+    """Terminal failed tasks requiring operator inspection or controlled replay."""
+
+    __tablename__ = "dead_letter_tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("task_dispatches.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    stage: Mapped[str] = mapped_column(String(50), nullable=False)
+    failure_classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts_exhausted: Mapped[int] = mapped_column(Integer, nullable=False)
+    replayed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    replayed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )

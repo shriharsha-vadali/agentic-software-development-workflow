@@ -105,14 +105,134 @@ class Settings(BaseSettings):
         default="sqlite+aiosqlite:///./jobs.db",
         description=(
             "SQLAlchemy async connection string.\n"
-            "Phase 1 uses SQLite — no separate database server is required.\n"
-            "Format:  sqlite+aiosqlite:///./relative/path/to/file.db\n"
-            "         sqlite+aiosqlite:////absolute/path/to/file.db\n"
-            "         sqlite+aiosqlite:///:memory:   ← fastest, used in tests\n"
-            "The 'aiosqlite' driver is mandatory because FastAPI and SQLAlchemy\n"
-            "run all database I/O asynchronously.\n"
-            "To migrate to PostgreSQL in a later phase, change only this string."
+            "Supports SQLite (sqlite+aiosqlite:///...) for local dev/testing and\n"
+            "PostgreSQL (postgresql+asyncpg://...) for production."
         ),
+    )
+
+    db_pool_size: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="PostgreSQL connection pool size.",
+    )
+
+    db_max_overflow: int = Field(
+        default=20,
+        ge=0,
+        le=100,
+        description="Maximum overflow connections above db_pool_size for PostgreSQL.",
+    )
+
+    db_pool_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        description="Seconds to wait for a pooled database connection before timing out.",
+    )
+
+    db_connect_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=120.0,
+        description="Database connection establishment timeout in seconds.",
+    )
+
+    auto_create_tables: bool | None = Field(
+        default=None,
+        description=(
+            "Whether init_db() runs metadata.create_all() at startup. "
+            "Defaults to False in production (use Alembic) and True in dev/test."
+        ),
+    )
+
+    max_request_body_bytes: int = Field(
+        default=1_048_576,
+        ge=1024,
+        le=104_857_600,
+        description="Maximum allowed HTTP request body size in bytes (default 1 MiB).",
+    )
+
+    idempotency_ttl_seconds: int = Field(
+        default=86400,
+        ge=60,
+        description="Retention TTL in seconds for persisted Idempotency-Key records.",
+    )
+
+    # =========================================================================
+    # Distributed Job Orchestration & Redis Queue settings (Phase 2)
+    # =========================================================================
+
+    task_queue_backend: str = Field(
+        default="",
+        description=(
+            "Durable task queue backend: 'redis' (required/default in production) or 'memory' "
+            "(default in local dev / offline tests)."
+        ),
+    )
+
+    redis_url: str = Field(
+        default="redis://localhost:6379/0",
+        description="Redis connection URL for distributed task queue transport.",
+    )
+
+    redis_stream_name: str = Field(
+        default="agentic:tasks",
+        description="Redis Stream key used for task dispatch.",
+    )
+
+    redis_consumer_group: str = Field(
+        default="agentic-workers",
+        description="Redis Stream consumer group name for distributed workers.",
+    )
+
+    worker_concurrency: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        description="Maximum concurrent tasks per worker process.",
+    )
+
+    worker_lease_seconds: float = Field(
+        default=60.0,
+        gt=1.0,
+        le=3600.0,
+        description="Task execution lease duration in seconds before stale-lease reclamation.",
+    )
+
+    worker_heartbeat_interval_seconds: float = Field(
+        default=15.0,
+        gt=0.5,
+        le=300.0,
+        description="Interval in seconds between worker heartbeat & lease renewal updates.",
+    )
+
+    outbox_poll_interval_seconds: float = Field(
+        default=2.0,
+        gt=0.1,
+        le=60.0,
+        description="Interval in seconds for outbox reconciliation polling.",
+    )
+
+    task_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description="Maximum infrastructure retry attempts before dead-lettering a task.",
+    )
+
+    task_retry_base_seconds: float = Field(
+        default=2.0,
+        gt=0.0,
+        le=300.0,
+        description="Base delay in seconds for exponential backoff.",
+    )
+
+    task_retry_max_seconds: float = Field(
+        default=60.0,
+        gt=0.5,
+        le=3600.0,
+        description="Maximum backoff delay in seconds between retries.",
     )
 
     # =========================================================================
@@ -397,27 +517,23 @@ class Settings(BaseSettings):
 
     @field_validator("database_url", mode="before")
     @classmethod
-    def validate_sqlite_only(cls, value: object) -> str:
+    def validate_database_url(cls, value: object) -> str:
         """
-        Enforce SQLite-only constraint for Phase 1.
-
-        Why:  Phase 1 installs only 'aiosqlite' as the async database driver.
-              Accidentally pointing at a PostgreSQL or MySQL URL would produce
-              a confusing ImportError deep inside SQLAlchemy at runtime.
-              This validator makes the constraint explicit and the error message
-              clear.
-
-        Phase 2 / 3 can remove this validator once additional drivers are added.
+        Validate that database_url uses a supported async SQLite or PostgreSQL driver.
         """
-        url = str(value)
-        if not url.startswith("sqlite"):
+        url = str(value).strip()
+        if url.startswith(("sqlite+aiosqlite://", "sqlite://")):
+            return url
+        if url.startswith("postgresql+asyncpg://"):
+            return url
+        if url.startswith(("postgresql://", "postgres://")):
             raise ValueError(
-                f"Phase 1 only supports SQLite database URLs.\n"
-                f"  Received: '{url}'\n"
-                f"  Expected: a URL starting with 'sqlite+aiosqlite:///'\n"
-                f"  Example:  sqlite+aiosqlite:///./jobs.db"
+                "PostgreSQL URLs must use the asyncpg driver: 'postgresql+asyncpg://...'."
             )
-        return url
+        raise ValueError(
+            "Unsupported database_url scheme. Expected 'sqlite+aiosqlite:///...' "
+            "or 'postgresql+asyncpg://...'."
+        )
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -472,7 +588,26 @@ class Settings(BaseSettings):
                     raise ValueError(
                         "api_key must be at least 16 characters in production environments."
                     )
+        if not self.task_queue_backend:
+            self.task_queue_backend = "redis" if env == "production" else "memory"
+        elif env == "production" and self.task_queue_backend.strip().lower() != "redis":
+            raise ValueError("task_queue_backend must be 'redis' when environment is 'production'.")
         return self
+
+    @field_validator("task_queue_backend", mode="before")
+    @classmethod
+    def normalise_task_queue_backend(cls, value: object) -> str:
+        """Normalise task_queue_backend to lowercase and restrict to 'redis', 'memory', or unset."""
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("task_queue_backend must be a string")
+        clean = value.strip().lower()
+        if not clean:
+            return ""
+        if clean not in ("redis", "memory"):
+            raise ValueError(f"Invalid task_queue_backend '{value}'. Must be 'redis' or 'memory'.")
+        return clean
 
     # =========================================================================
     # Convenience properties

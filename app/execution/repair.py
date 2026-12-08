@@ -143,7 +143,25 @@ class RepairEngine:
                         codebase_context=codebase_context,
                         repair_context=failure_summary,
                     )
-                    self.coder.validate_and_apply_changes(job.id, repair_result.changes)
+                    # Scope guard: reject unauthorized file deletions or oversized patches
+                    total_bytes = sum(len(c.content.encode("utf-8")) for c in repair_result.changes)
+                    if total_bytes > 512_000:
+                        raise ValueError(
+                            f"Repair patch size ({total_bytes} bytes) exceeds 512000-byte limit."
+                        )
+                    allowed_deletes = set(getattr(plan, "files_to_delete", []) or [])
+                    for ch in repair_result.changes:
+                        if ch.action == "delete" and ch.path not in allowed_deletes:
+                            raise ValueError(
+                                f"Repair attempted unauthorized deletion of '{ch.path}' "
+                                "outside approved plan scope."
+                            )
+                    _, repair_diff = self.coder.validate_and_apply_changes(
+                        job.id, repair_result.changes
+                    )
+                    if repair_diff:
+                        db.add(Artifact(job_id=job.id, artifact_type="diff", content=repair_diff))
+                        await db.commit()
                 except Exception as err:
                     logger.error("Failed during repair generation/application: %s", err)
                     return RepairLoopResult(

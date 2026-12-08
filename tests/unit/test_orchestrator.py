@@ -6,6 +6,8 @@ Unit tests for JobStateMachine and JobOrchestrator (app/orchestrator/).
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, patch
+
 import httpx
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -152,8 +154,14 @@ class TestJobOrchestrator:
                 await db.commit()
                 job_id = job.id
 
-            # Run planning phase
-            paused_job = await orchestrator.run_planning_phase(job_id)
+            # Run planning phase (mock git clone for unit test without real remote)
+            with patch.object(
+                orchestrator.git_service,
+                "clone_repository",
+                new_callable=AsyncMock,
+                return_value=("main", "0" * 40),
+            ):
+                paused_job = await orchestrator.run_planning_phase(job_id)
 
             assert paused_job.status == JobStatus.AWAITING_APPROVAL
             assert paused_job.plan is not None
@@ -237,4 +245,31 @@ class TestJobOrchestrator:
         async with test_session_factory() as db:
             refreshed = (await db.execute(Job.__table__.select())).first()
             assert refreshed.status == "FAILED"
+            assert "GENERATING_CODE" in refreshed.error_message
             assert "Safe recovery applied" in refreshed.error_message
+
+    async def test_clone_url_validation_rejects_insecure_and_foreign_hosts(self) -> None:
+        """C-01 security: validate_clone_url rejects non-HTTPS, credentials, and foreign hosts."""
+        from app.services.git_service import GitServiceError, GitWorkspaceService
+
+        for bad_url in (
+            "http://github.com/octocat/repo.git",
+            "file:///tmp/repo.git",
+            "ssh://git@github.com/octocat/repo.git",
+            "https://user:secret@github.com/octocat/repo.git",
+            "https://evil.example.com/octocat/repo.git",
+            "https://github.com/octocat/repo.git?token=abc",
+        ):
+            with pytest.raises(GitServiceError):
+                GitWorkspaceService.validate_clone_url(bad_url)
+
+        ok_url = GitWorkspaceService.validate_clone_url("https://github.com/octocat/repo.git")
+        assert ok_url == "https://github.com/octocat/repo.git"
+
+    async def test_push_branch_refuses_default_branch(self, tmp_path) -> None:
+        """complete_pull_request / push_branch must never push to default branch."""
+        from app.services.git_service import GitServiceError, GitWorkspaceService
+
+        git_svc = GitWorkspaceService()
+        with pytest.raises(GitServiceError, match="protected or default branch"):
+            await git_svc.push_branch(tmp_path, "main", default_branch="main")

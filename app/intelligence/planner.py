@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.llm import BaseLLMClient
 from app.db.models import Artifact, Job, JobStatus, Plan
+from app.services.workflow_auth import compute_plan_content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +209,8 @@ class PlanningEngine:
             f"## Test Plan\n{plan_data.test_plan}\n"
         )
 
+        content_hash = compute_plan_content_hash(raw_text, steps_json)
+
         # Check if job already has a plan (e.g. revision after rejection)
         plan_stmt = select(Plan).where(Plan.job_id == job.id)
         plan_result = await db.execute(plan_stmt)
@@ -219,12 +222,19 @@ class PlanningEngine:
             plan.steps = steps_json
             plan.status = "draft"
             plan.human_feedback = None
+            plan.revision = (plan.revision or 1) + 1
+            plan.content_hash = content_hash
+            plan.approved_plan_hash = None
+            plan.approved_base_commit_sha = None
+            plan.approved_at = None
         else:
             plan = Plan(
                 job_id=job.id,
                 raw_text=raw_text,
                 steps=steps_json,
                 status="draft",
+                revision=1,
+                content_hash=content_hash,
             )
             db.add(plan)
 

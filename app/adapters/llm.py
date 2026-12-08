@@ -259,15 +259,17 @@ class MockLLMClient(BaseLLMClient):
             return response_model.model_validate({})
 
 
-def get_llm_client(settings: Settings = get_settings()) -> BaseLLMClient:
+def get_llm_client(settings: Settings | None = None) -> BaseLLMClient:
     """Dependency / factory returning configured LLM client."""
+    resolved_settings = settings or get_settings()
     # If API key is placeholder or empty, fall back to MockLLMClient for testing safety
-    token_str = settings.llm_api_key.get_secret_value().strip()
+    token_str = resolved_settings.llm_api_key.get_secret_value().strip()
     if not token_str or "placeholder" in token_str.lower() or "your_" in token_str.lower():
         return MockLLMClient()
 
     return OpenAILLMClient(
-        api_key=settings.llm_api_key,
-        model=settings.llm_model,
+        api_key=resolved_settings.llm_api_key,
+        base_url=resolved_settings.llm_api_base_url,
+        model=resolved_settings.llm_model,
         timeout=60.0,
     )

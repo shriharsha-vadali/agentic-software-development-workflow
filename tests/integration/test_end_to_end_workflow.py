@@ -30,6 +30,10 @@ COMPLETED State
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
 import httpx
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -41,6 +45,26 @@ from app.execution.runner import LocalSubprocessBackend, SandboxRunner
 from app.intelligence.workspace import WorkspaceManager
 from app.orchestrator.workflow import JobOrchestrator
 from app.services.approval import UnapprovedPlanExecutionError
+from app.services.git_service import GitWorkspaceService
+
+
+def _create_local_bare_repo(base_dir: Path, name: str = "remote.git") -> Path:
+    """Create a real bare Git repository with an initial commit on 'main'."""
+    bare_dir = base_dir / name
+    seed_dir = base_dir / f"{name}_seed"
+    bare_dir.mkdir(parents=True, exist_ok=True)
+    seed_dir.mkdir(parents=True, exist_ok=True)
+
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_dir)], check=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed_dir)], check=True)
+    subprocess.run(["git", "config", "user.name", "Test Seed"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "seed@example.com"], cwd=seed_dir, check=True)
+    (seed_dir / "README.md").write_text("# Seed Repo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=seed_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=seed_dir, check=True)
+    subprocess.run(["git", "remote", "add", "origin", bare_dir.as_uri()], cwd=seed_dir, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_dir, check=True)
+    return bare_dir
 
 
 @pytest.fixture
@@ -165,65 +189,82 @@ class TestEndToEndWorkflow:
             }
         )
 
-        ws_mgr = WorkspaceManager(base_workspaces_dir=tmp_path)
+        ws_mgr = WorkspaceManager(base_workspaces_dir=tmp_path / "ws")
+        bare_repo = _create_local_bare_repo(tmp_path)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(github_handler)) as mock_http:
             gh_client = GitHubClient(token="ghp_test", http_client=mock_http)
             runner = SandboxRunner(backend=LocalSubprocessBackend(allow_host_execution=True))
+            git_svc = GitWorkspaceService(runner=None, allow_file_transport=True)
             orchestrator = JobOrchestrator(
                 session_factory=e2e_session_factory,
                 github_client=gh_client,
                 llm_client=llm_client,
                 workspace_manager=ws_mgr,
                 runner=runner,
+                git_service=git_svc,
             )
 
-            # PHASE 1: Issue Ingestion & Job Creation
-            async with e2e_session_factory() as db:
-                from app.services.issue_ingestion import IssueIngestionService
+            with patch.object(orchestrator, "_resolve_clone_url", return_value=bare_repo.as_uri()):
+                # PHASE 1: Issue Ingestion & Job Creation
+                async with e2e_session_factory() as db:
+                    from app.services.issue_ingestion import IssueIngestionService
 
-                ingest_svc = IssueIngestionService(gh_client)
-                job, normalized = await ingest_svc.ingest_issue(db, "octocat", "calculator", 101)
-                job_id = job.id
-                assert job.status == JobStatus.PENDING
+                    ingest_svc = IssueIngestionService(gh_client)
+                    job, normalized = await ingest_svc.ingest_issue(
+                        db, "octocat", "calculator", 101
+                    )
+                    job_id = job.id
+                    assert job.status == JobStatus.PENDING
 
-            # PHASE 2: Planning Phase (Indexing, Retrieval, Plan Generation)
-            paused_job = await orchestrator.run_planning_phase(job_id)
-            assert paused_job.status == JobStatus.AWAITING_APPROVAL
-            assert paused_job.plan is not None
-            assert paused_job.plan.status == "draft"
+                # PHASE 2: Planning Phase (Clone, Indexing, Retrieval, Plan Generation)
+                paused_job = await orchestrator.run_planning_phase(job_id)
+                assert paused_job.status == JobStatus.AWAITING_APPROVAL
+                assert paused_job.plan is not None
+                assert paused_job.plan.status == "draft"
 
-            # Check that an unapproved execution attempt is strictly rejected!
-            with pytest.raises(UnapprovedPlanExecutionError):
-                await orchestrator.run_execution_phase(job_id)
+                # Check that an unapproved execution attempt is strictly rejected!
+                with pytest.raises(UnapprovedPlanExecutionError):
+                    await orchestrator.run_execution_phase(job_id)
 
-            # PHASE 3: Human Approval Gate
-            async with e2e_session_factory() as db:
-                from app.services.approval import PlanApprovalService
+                # PHASE 3: Human Approval Gate
+                async with e2e_session_factory() as db:
+                    from app.services.approval import PlanApprovalService
 
-                approved_job = await PlanApprovalService.review_plan(
-                    db, job_id, decision="approved"
+                    approved_job = await PlanApprovalService.review_plan(
+                        db, job_id, decision="approved"
+                    )
+                    assert approved_job.status == JobStatus.GENERATING_CODE
+                    assert approved_job.plan.status == "approved"
+
+                # PHASE 4: Execution Phase (Code Generation, Sandbox Pytest Execution)
+                executed_job = await orchestrator.run_execution_phase(job_id)
+                assert executed_job.status == JobStatus.OPENING_PR
+
+                # Verify diff and test_output artifacts were persisted
+                art_types = [a.artifact_type for a in executed_job.artifacts]
+                assert "diff" in art_types
+                assert "test_output" in art_types
+
+                # PHASE 5: Human PR Authorization Gate & Push + PR Submission
+                completed_job = await orchestrator.complete_pull_request(job_id)
+                assert completed_job.status == JobStatus.COMPLETED
+
+                # Verify PR URL and push artifacts, and verify branch exists in bare remote
+                pr_arts = [a for a in completed_job.artifacts if a.artifact_type == "pr_url"]
+                assert len(pr_arts) == 1
+                assert "https://github.com/octocat/calculator/pull/12" in pr_arts[0].content
+                push_arts = [
+                    a for a in completed_job.artifacts if a.artifact_type == "pr_push_state"
+                ]
+                assert len(push_arts) == 1
+                ls_remote = subprocess.run(
+                    ["git", "ls-remote", "--heads", str(bare_repo), f"agent/issue-101-{job_id}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
                 )
-                assert approved_job.status == JobStatus.GENERATING_CODE
-                assert approved_job.plan.status == "approved"
-
-            # PHASE 4: Execution Phase (Code Generation, Sandbox Pytest Execution)
-            executed_job = await orchestrator.run_execution_phase(job_id)
-            assert executed_job.status == JobStatus.OPENING_PR
-
-            # Verify diff and test_output artifacts were persisted
-            art_types = [a.artifact_type for a in executed_job.artifacts]
-            assert "diff" in art_types
-            assert "test_output" in art_types
-
-            # PHASE 5: Human PR Authorization Gate & PR Submission
-            completed_job = await orchestrator.complete_pull_request(job_id)
-            assert completed_job.status == JobStatus.COMPLETED
-
-            # Verify PR URL artifact
-            pr_arts = [a for a in completed_job.artifacts if a.artifact_type == "pr_url"]
-            assert len(pr_arts) == 1
-            assert "https://github.com/octocat/calculator/pull/12" in pr_arts[0].content
+                assert f"refs/heads/agent/issue-101-{job_id}" in ls_remote.stdout
 
     async def test_plan_rejection_and_revision_flow(self, e2e_session_factory, tmp_path) -> None:
         """Plan rejected by human -> revised by AI -> approved -> completed."""
@@ -267,45 +308,49 @@ class TestEndToEndWorkflow:
         }
 
         llm_client = MockLLMClient(predefined_responses={"GitHub Issue Information": mock_plan})
-        ws_mgr = WorkspaceManager(base_workspaces_dir=tmp_path)
+        ws_mgr = WorkspaceManager(base_workspaces_dir=tmp_path / "ws2")
+        bare_repo = _create_local_bare_repo(tmp_path, name="service.git")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(github_handler)) as mock_http:
             gh_client = GitHubClient(token="ghp_test", http_client=mock_http)
             runner = SandboxRunner(backend=LocalSubprocessBackend(allow_host_execution=True))
+            git_svc = GitWorkspaceService(runner=None, allow_file_transport=True)
             orchestrator = JobOrchestrator(
                 session_factory=e2e_session_factory,
                 github_client=gh_client,
                 llm_client=llm_client,
                 workspace_manager=ws_mgr,
                 runner=runner,
+                git_service=git_svc,
             )
 
-            # Ingest & Plan
-            async with e2e_session_factory() as db:
-                from app.services.issue_ingestion import IssueIngestionService
+            with patch.object(orchestrator, "_resolve_clone_url", return_value=bare_repo.as_uri()):
+                # Ingest & Plan
+                async with e2e_session_factory() as db:
+                    from app.services.issue_ingestion import IssueIngestionService
 
-                job, _ = await IssueIngestionService(gh_client).ingest_issue(
-                    db, "octocat", "service", 5
-                )
-                job_id = job.id
+                    job, _ = await IssueIngestionService(gh_client).ingest_issue(
+                        db, "octocat", "service", 5
+                    )
+                    job_id = job.id
 
-            await orchestrator.run_planning_phase(job_id)
+                await orchestrator.run_planning_phase(job_id)
 
-            # Human rejects plan with feedback
-            async with e2e_session_factory() as db:
-                from app.services.approval import PlanApprovalService
+                # Human rejects plan with feedback
+                async with e2e_session_factory() as db:
+                    from app.services.approval import PlanApprovalService
 
-                rejected_job = await PlanApprovalService.review_plan(
-                    db,
-                    job_id,
-                    decision="rejected",
-                    feedback="Please use asyncpg instead of aiosqlite",
-                )
-                assert rejected_job.status == JobStatus.PLANNING
-                assert rejected_job.plan.status == "rejected"
-                assert "asyncpg" in (rejected_job.plan.human_feedback or "")
+                    rejected_job = await PlanApprovalService.review_plan(
+                        db,
+                        job_id,
+                        decision="rejected",
+                        feedback="Please use asyncpg instead of aiosqlite",
+                    )
+                    assert rejected_job.status == JobStatus.PLANNING
+                    assert rejected_job.plan.status == "rejected"
+                    assert "asyncpg" in (rejected_job.plan.human_feedback or "")
 
-            # Re-run planning phase: regenerates plan with feedback and returns to AWAITING_APPROVAL
-            revised_job = await orchestrator.run_planning_phase(job_id)
-            assert revised_job.status == JobStatus.AWAITING_APPROVAL
-            assert revised_job.plan.status == "draft"
+                # Re-run planning phase: regenerates plan with feedback -> AWAITING_APPROVAL
+                revised_job = await orchestrator.run_planning_phase(job_id)
+                assert revised_job.status == JobStatus.AWAITING_APPROVAL
+                assert revised_job.plan.status == "draft"

@@ -10,7 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import Select, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,8 +30,10 @@ from app.api.schemas import (
 )
 from app.core.auth import get_current_api_key
 from app.core.config import get_settings
-from app.db.models import Job, JobStatus
+from app.db.models import DeadLetterTask, Job, JobStatus, TaskDispatch, TaskLease, WorkerHeartbeat
 from app.db.session import AsyncSessionLocal, get_db
+from app.orchestrator.dispatch import TaskDispatcher, TaskRepository
+from app.orchestrator.queue import TaskQueueBackend
 from app.orchestrator.state_machine import (
     InvalidTransitionError,
     JobStateMachine,
@@ -40,6 +43,11 @@ from app.services.approval import (
     InvalidJobStateForApprovalError,
     MissingPlanError,
     PlanApprovalService,
+)
+from app.services.idempotency import (
+    IdempotencyConflictError,
+    IdempotencyInProgressError,
+    IdempotencyService,
 )
 from app.services.issue_ingestion import (
     DuplicateJobError,
@@ -78,6 +86,11 @@ def get_app_github_client(request: Request) -> GitHubClient:
     return client
 
 
+def get_task_queue(request: Request) -> TaskQueueBackend | None:
+    """Return application-scoped TaskQueueBackend from app.state if configured."""
+    return getattr(request.app.state, "task_queue", None)
+
+
 def get_orchestrator(
     request: Request,
     github_client: GitHubClient = Depends(get_app_github_client),
@@ -91,6 +104,7 @@ def get_orchestrator(
         orchestrator = JobOrchestrator(
             session_factory=AsyncSessionLocal,
             github_client=github_client,
+            task_queue=getattr(request.app.state, "task_queue", None),
         )
         request.app.state.orchestrator = orchestrator
     return orchestrator
@@ -314,7 +328,8 @@ async def update_job_status(
         )
 
     try:
-        JobStateMachine.transition(
+        await JobStateMachine.atomic_transition(
+            db,
             job,
             payload.status,
             payload.error_message,
@@ -443,7 +458,7 @@ async def get_job_artifacts(
             "model": ErrorResponse,
             "description": "Job is not in AWAITING_APPROVAL state or already reviewed.",
         },
-        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {
             "model": ErrorResponse,
             "description": "Validation error on approval decision or missing feedback.",
         },
@@ -453,10 +468,29 @@ async def approve_plan(
     payload: ApprovePlanRequest,
     job_id: Annotated[int, Path(gt=0, description="Positive integer job identifier")],
     db: AsyncSession = Depends(get_db),
-) -> JobDetailResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    api_key: Annotated[str | None, Depends(get_current_api_key)] = None,
+) -> JobDetailResponse | JSONResponse:
     """Approve or reject the plan for a job in AWAITING_APPROVAL state."""
+    idem_record = None
+    if idempotency_key is not None:
+        try:
+            idem_record, replay = await IdempotencyService.begin_or_replay(
+                db,
+                key=idempotency_key,
+                caller_scope=IdempotencyService.compute_caller_scope(api_key),
+                operation=f"POST:/jobs/{job_id}/approve",
+                request_hash=IdempotencyService.compute_request_hash(payload),
+                ttl_seconds=get_settings().idempotency_ttl_seconds,
+            )
+            if replay is not None:
+                return replay
+        except (IdempotencyConflictError, IdempotencyInProgressError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     job = (await db.execute(_job_detail_query(job_id))).scalars().first()
     if job is None:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Job with id {job_id} not found.",
@@ -470,22 +504,27 @@ async def approve_plan(
             feedback=payload.feedback,
         )
     except MissingPlanError as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
     except (InvalidJobStateForApprovalError, WorkflowAuthorizationError) as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
     except ValueError as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
-    return JobDetailResponse.model_validate(updated_job)
+    resp_model = JobDetailResponse.model_validate(updated_job)
+    await IdempotencyService.complete(db, idem_record, status.HTTP_200_OK, resp_model)
+    return resp_model
 
 
 @router.post(
@@ -499,8 +538,26 @@ async def ingest_job(
     db: AsyncSession = Depends(get_db),
     github_client: GitHubClient = Depends(get_app_github_client),
     orchestrator: JobOrchestrator = Depends(get_orchestrator),
-) -> JobDetailResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    api_key: Annotated[str | None, Depends(get_current_api_key)] = None,
+) -> JobDetailResponse | JSONResponse:
     """Ingest issue directly from GitHub API and queue background planning."""
+    idem_record = None
+    if idempotency_key is not None:
+        try:
+            idem_record, replay = await IdempotencyService.begin_or_replay(
+                db,
+                key=idempotency_key,
+                caller_scope=IdempotencyService.compute_caller_scope(api_key),
+                operation="POST:/jobs/ingest",
+                request_hash=IdempotencyService.compute_request_hash(payload),
+                ttl_seconds=get_settings().idempotency_ttl_seconds,
+            )
+            if replay is not None:
+                return replay
+        except (IdempotencyConflictError, IdempotencyInProgressError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     ingestion_service = IssueIngestionService(github_client)
     try:
         job, _ = await ingestion_service.ingest_issue(
@@ -510,18 +567,37 @@ async def ingest_job(
             issue_number=payload.resolved_issue_number,
         )
     except DuplicateJobError as err:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err)) from err
     except PullRequestNotAllowedError as err:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(err)
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(err)
         ) from err
+    except Exception:
+        await IdempotencyService.abort(db, idem_record)
+        raise
 
-    # Launch background planning phase
-    orchestrator.start_background_planning(job.id)
+    # Launch planning via durable outbox when task_queue is active, else in-process fallback
+    task_queue = orchestrator.task_queue
+    if task_queue is not None:
+        await TaskDispatcher.enqueue(
+            db,
+            job_id=job.id,
+            stage="planning",
+            idempotency_key=f"ingest:{job.id}:planning",
+            max_attempts=get_settings().task_max_attempts,
+        )
+        await db.commit()
+        await TaskDispatcher.publish_pending_outbox(db, task_queue)
+    else:
+        orchestrator.start_background_planning(job.id)
 
     res = await db.execute(_job_detail_query(job.id))
     detail = res.scalars().one()
-    return JobDetailResponse.model_validate(detail)
+    resp_model = JobDetailResponse.model_validate(detail)
+    await IdempotencyService.complete(db, idem_record, status.HTTP_201_CREATED, resp_model)
+    return resp_model
 
 
 @router.post(
@@ -550,7 +626,19 @@ async def start_job(
             detail=str(exc),
         ) from exc
 
-    orchestrator.start_background_planning(job.id)
+    task_queue = orchestrator.task_queue
+    if task_queue is not None:
+        await TaskDispatcher.enqueue(
+            db,
+            job_id=job.id,
+            stage="planning",
+            idempotency_key=f"start:{job.id}:planning:v{job.version}",
+            max_attempts=get_settings().task_max_attempts,
+        )
+        await db.commit()
+        await TaskDispatcher.publish_pending_outbox(db, task_queue)
+    else:
+        orchestrator.start_background_planning(job.id)
     return JobDetailResponse.model_validate(job)
 
 
@@ -564,10 +652,29 @@ async def execute_job(
     job_id: Annotated[int, Path(gt=0, description="Positive integer job identifier")],
     db: AsyncSession = Depends(get_db),
     orchestrator: JobOrchestrator = Depends(get_orchestrator),
-) -> JobDetailResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    api_key: Annotated[str | None, Depends(get_current_api_key)] = None,
+) -> JobDetailResponse | JSONResponse:
     """Trigger background code generation and sandboxed test execution for approved job."""
+    idem_record = None
+    if idempotency_key is not None:
+        try:
+            idem_record, replay = await IdempotencyService.begin_or_replay(
+                db,
+                key=idempotency_key,
+                caller_scope=IdempotencyService.compute_caller_scope(api_key),
+                operation=f"POST:/jobs/{job_id}/execute",
+                request_hash=IdempotencyService.compute_request_hash({"job_id": job_id}),
+                ttl_seconds=get_settings().idempotency_ttl_seconds,
+            )
+            if replay is not None:
+                return replay
+        except (IdempotencyConflictError, IdempotencyInProgressError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     job = (await db.execute(_job_detail_query(job_id))).scalars().first()
     if job is None:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
         )
@@ -575,13 +682,28 @@ async def execute_job(
     try:
         WorkflowAuthorizationPolicy.authorize_execution(job)
     except WorkflowAuthorizationError as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
 
-    orchestrator.start_background_execution(job.id)
-    return JobDetailResponse.model_validate(job)
+    task_queue = orchestrator.task_queue
+    if task_queue is not None:
+        await TaskDispatcher.enqueue(
+            db,
+            job_id=job.id,
+            stage="execution",
+            idempotency_key=f"execute:{job.id}:execution:v{job.version}",
+            max_attempts=get_settings().task_max_attempts,
+        )
+        await db.commit()
+        await TaskDispatcher.publish_pending_outbox(db, task_queue)
+    else:
+        orchestrator.start_background_execution(job.id)
+    resp_model = JobDetailResponse.model_validate(job)
+    await IdempotencyService.complete(db, idem_record, status.HTTP_200_OK, resp_model)
+    return resp_model
 
 
 @router.post(
@@ -594,10 +716,29 @@ async def approve_pr(
     job_id: Annotated[int, Path(gt=0, description="Positive integer job identifier")],
     db: AsyncSession = Depends(get_db),
     orchestrator: JobOrchestrator = Depends(get_orchestrator),
-) -> JobDetailResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    api_key: Annotated[str | None, Depends(get_current_api_key)] = None,
+) -> JobDetailResponse | JSONResponse:
     """Human authorization checkpoint to commit and open remote Pull Request."""
+    idem_record = None
+    if idempotency_key is not None:
+        try:
+            idem_record, replay = await IdempotencyService.begin_or_replay(
+                db,
+                key=idempotency_key,
+                caller_scope=IdempotencyService.compute_caller_scope(api_key),
+                operation=f"POST:/jobs/{job_id}/approve-pr",
+                request_hash=IdempotencyService.compute_request_hash({"job_id": job_id}),
+                ttl_seconds=get_settings().idempotency_ttl_seconds,
+            )
+            if replay is not None:
+                return replay
+        except (IdempotencyConflictError, IdempotencyInProgressError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     job = (await db.execute(_job_detail_query(job_id))).scalars().first()
     if job is None:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
         )
@@ -605,6 +746,7 @@ async def approve_pr(
     try:
         WorkflowAuthorizationPolicy.authorize_pr_creation(job)
     except (PRAuthorizationError, WorkflowAuthorizationError) as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
@@ -613,14 +755,18 @@ async def approve_pr(
     try:
         updated = await orchestrator.complete_pull_request(job_id)
     except (PRAuthorizationError, WorkflowAuthorizationError) as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except Exception as err:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(err)
         ) from err
 
     res = await db.execute(_job_detail_query(updated.id))
-    return JobDetailResponse.model_validate(res.scalars().one())
+    resp_model = JobDetailResponse.model_validate(res.scalars().one())
+    await IdempotencyService.complete(db, idem_record, status.HTTP_200_OK, resp_model)
+    return resp_model
 
 
 @router.post(
@@ -633,10 +779,29 @@ async def cancel_job(
     job_id: Annotated[int, Path(gt=0, description="Positive integer job identifier")],
     db: AsyncSession = Depends(get_db),
     orchestrator: JobOrchestrator = Depends(get_orchestrator),
-) -> JobDetailResponse:
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    api_key: Annotated[str | None, Depends(get_current_api_key)] = None,
+) -> JobDetailResponse | JSONResponse:
     """Cancel an in-flight job, terminating tasks and marking status as FAILED."""
+    idem_record = None
+    if idempotency_key is not None:
+        try:
+            idem_record, replay = await IdempotencyService.begin_or_replay(
+                db,
+                key=idempotency_key,
+                caller_scope=IdempotencyService.compute_caller_scope(api_key),
+                operation=f"POST:/jobs/{job_id}/cancel",
+                request_hash=IdempotencyService.compute_request_hash({"job_id": job_id}),
+                ttl_seconds=get_settings().idempotency_ttl_seconds,
+            )
+            if replay is not None:
+                return replay
+        except (IdempotencyConflictError, IdempotencyInProgressError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     job = (await db.execute(_job_detail_query(job_id))).scalars().first()
     if job is None:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
         )
@@ -644,11 +809,109 @@ async def cancel_job(
     try:
         WorkflowAuthorizationPolicy.authorize_cancellation(job)
     except WorkflowAuthorizationError as exc:
+        await IdempotencyService.abort(db, idem_record)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
 
-    cancelled = await orchestrator.cancel_job(job_id)
+    try:
+        cancelled = await orchestrator.cancel_job(job_id)
+    except WorkflowAuthorizationError as exc:
+        await IdempotencyService.abort(db, idem_record)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
     res = await db.execute(_job_detail_query(cancelled.id))
-    return JobDetailResponse.model_validate(res.scalars().one())
+    resp_model = JobDetailResponse.model_validate(res.scalars().one())
+    await IdempotencyService.complete(db, idem_record, status.HTTP_200_OK, resp_model)
+    return resp_model
+
+
+@router.get(
+    "/metrics/orchestration",
+    status_code=status.HTTP_200_OK,
+    summary="Operational orchestration metrics",
+)
+async def get_orchestration_metrics(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int | float | None]:
+    """Return queue depth, worker heartbeats, leases, outbox, DLQ, and cancellation counts."""
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    task_queue = getattr(request.app.state, "task_queue", None)
+    queue_depth = await task_queue.queue_depth() if task_queue is not None else 0
+
+    active_workers = (
+        await db.execute(
+            select(func.count())
+            .select_from(WorkerHeartbeat)
+            .where(WorkerHeartbeat.status == "active")
+        )
+    ).scalar_one()
+    latest_hb = (await db.execute(select(func.max(WorkerHeartbeat.last_heartbeat_at)))).scalar_one()
+    heartbeat_age_seconds = (
+        round((now - latest_hb).total_seconds(), 2) if latest_hb is not None else None
+    )
+
+    active_leases = (
+        await db.execute(
+            select(func.count()).select_from(TaskLease).where(TaskLease.status == "active")
+        )
+    ).scalar_one()
+    expired_leases = (
+        await db.execute(
+            select(func.count()).select_from(TaskLease).where(TaskLease.status == "expired")
+        )
+    ).scalar_one()
+    outbox_pending = (
+        await db.execute(
+            select(func.count())
+            .select_from(TaskDispatch)
+            .where(TaskDispatch.outbox_status == "pending")
+        )
+    ).scalar_one()
+    dead_letter_count = (
+        await db.execute(select(func.count()).select_from(DeadLetterTask))
+    ).scalar_one()
+    cancelled_jobs = (
+        await db.execute(
+            select(func.count()).select_from(Job).where(Job.cancellation_requested.is_(True))
+        )
+    ).scalar_one()
+
+    return {
+        "queue_depth": queue_depth,
+        "active_workers": int(active_workers),
+        "latest_worker_heartbeat_age_seconds": heartbeat_age_seconds,
+        "active_leases": int(active_leases),
+        "expired_leases": int(expired_leases),
+        "outbox_pending": int(outbox_pending),
+        "dead_letter_count": int(dead_letter_count),
+        "cancellation_count": int(cancelled_jobs),
+    }
+
+
+@router.post(
+    "/dlq/{dlq_id}/replay",
+    status_code=status.HTTP_200_OK,
+    summary="Replay a dead-lettered task",
+)
+async def replay_dead_letter_task(
+    dlq_id: Annotated[int, Path(gt=0, description="Dead-letter record identifier")],
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Re-queue a dead-lettered task for controlled administrative replay."""
+    task_queue = getattr(request.app.state, "task_queue", None)
+    try:
+        replayed = await TaskRepository.replay_dead_letter(db, dlq_id=dlq_id, queue=task_queue)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return {
+        "task_id": replayed.id,
+        "job_id": replayed.job_id,
+        "stage": replayed.stage,
+        "task_status": replayed.task_status,
+    }

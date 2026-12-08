@@ -146,3 +146,19 @@ class TestPlanningEngine:
         assert len(plan_row.steps) == 1
         assert plan_struct.summary == "Fix calculation error in math module"
         assert job.status == JobStatus.AWAITING_APPROVAL
+
+    def test_get_llm_client_passes_configured_base_url(self, monkeypatch) -> None:
+        """H-01 regression: get_llm_client must forward settings.llm_api_base_url."""
+        from app.adapters.llm import OpenAILLMClient, get_llm_client
+        from app.core.config import Settings
+
+        settings = Settings(
+            github_token="ghp_test_token_1234567890",
+            llm_api_key="sk-real-key-value-1234567890",
+            llm_api_base_url="http://localhost:11434/v1/",
+            llm_model="llama3.2",
+        )
+        client = get_llm_client(settings)
+        assert isinstance(client, OpenAILLMClient)
+        assert client.base_url == "http://localhost:11434/v1"
+        assert client.model == "llama3.2"

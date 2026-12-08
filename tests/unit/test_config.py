@@ -284,19 +284,23 @@ class TestValidators:
         s = Settings(**VALID_OVERRIDES, database_url="sqlite+aiosqlite:///:memory:")
         assert ":memory:" in s.database_url
 
-    def test_postgresql_url_rejected_with_clear_message(self):
+    def test_postgresql_asyncpg_url_accepted_and_sync_rejected(self):
         """
-        A PostgreSQL URL is not supported in Phase 1.
-        The error message must explain WHY, not just say "invalid".
+        Phase 1B supports postgresql+asyncpg:// for production while rejecting
+        sync-only postgresql:// URLs with a clear error message.
         """
+        s = Settings(
+            **VALID_OVERRIDES,
+            database_url="postgresql+asyncpg://user:pass@localhost:5432/agentic_db",
+        )
+        assert s.database_url.startswith("postgresql+asyncpg://")
+
         with pytest.raises(ValidationError) as exc_info:
             Settings(
                 **VALID_OVERRIDES,
-                database_url="postgresql+asyncpg://user:pass@localhost/db",
+                database_url="postgresql://user:pass@localhost/db",
             )
-        # The error should guide the developer, not just dump a traceback
-        error_text = str(exc_info.value)
-        assert "Phase 1 only supports SQLite" in error_text
+        assert "asyncpg" in str(exc_info.value)
 
     # --- max_retries bounds ------------------------------------------------
 

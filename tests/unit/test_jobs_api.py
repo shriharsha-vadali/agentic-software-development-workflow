@@ -1173,3 +1173,99 @@ class TestOrchestratorAndClientLifecycle:
             await app_orchestrator.shutdown()
             await mock_http.aclose()
             test_app.dependency_overrides.clear()
+
+
+class TestPhase1ApiProductionAndIdempotency:
+    """Verify /api/v1 versioning, Idempotency-Key, correlation IDs, and size limits."""
+
+    async def test_api_v1_and_legacy_jobs_compatibility(self, client: httpx.AsyncClient) -> None:
+        create_resp = await client.post(
+            "/api/v1/jobs",
+            json={"issue_url": "https://github.com/octocat/hello-world/issues/201"},
+            headers={"X-Correlation-ID": "corr-v1-test"},
+        )
+        assert create_resp.status_code == 201
+        assert create_resp.headers["X-Correlation-ID"] == "corr-v1-test"
+        job_id = create_resp.json()["id"]
+
+        legacy_get = await client.get(f"/jobs/{job_id}")
+        assert legacy_get.status_code == 200
+        assert legacy_get.json()["id"] == job_id
+        assert "X-Correlation-ID" in legacy_get.headers
+
+    async def test_idempotency_key_replay_and_payload_conflict(
+        self, client: httpx.AsyncClient, test_db: async_sessionmaker[AsyncSession]
+    ) -> None:
+        from sqlalchemy import select
+
+        from app.db.models import IdempotencyRecord
+
+        create_resp = await client.post(
+            "/api/v1/jobs",
+            json={"issue_url": "https://github.com/octocat/hello-world/issues/202"},
+        )
+        job_id = create_resp.json()["id"]
+
+        async with test_db() as session:
+            job = await session.get(Job, job_id)
+            assert job is not None
+            job.status = JobStatus.AWAITING_APPROVAL
+            session.add(Plan(job_id=job_id, raw_text="Plan v1", status="draft"))
+            await session.commit()
+
+        # First approval with Idempotency-Key
+        r1 = await client.post(
+            f"/api/v1/jobs/{job_id}/approve",
+            json={"decision": "approved"},
+            headers={"Idempotency-Key": "approve-key-202"},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["status"] == "GENERATING_CODE"
+
+        # Identical replay must return 200 with same response (not 409)
+        r2 = await client.post(
+            f"/api/v1/jobs/{job_id}/approve",
+            json={"decision": "approved"},
+            headers={"Idempotency-Key": "approve-key-202"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["status"] == "GENERATING_CODE"
+
+        # Reusing same key with different payload must return 409 Conflict
+        r3 = await client.post(
+            f"/api/v1/jobs/{job_id}/approve",
+            json={"decision": "rejected", "feedback": "Changed payload"},
+            headers={"Idempotency-Key": "approve-key-202"},
+        )
+        assert r3.status_code == 409
+
+        # Verify no credentials stored in IdempotencyRecord
+        async with test_db() as session:
+            rec = (
+                await session.execute(
+                    select(IdempotencyRecord).where(
+                        IdempotencyRecord.idempotency_key == "approve-key-202"
+                    )
+                )
+            ).scalar_one()
+            assert rec.caller_scope == "anonymous"
+            assert rec.status == "completed"
+
+    async def test_request_size_limit_returns_413(
+        self, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+        monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", "1024")
+        get_settings.cache_clear()
+        try:
+            resp = await client.post(
+                "/api/v1/jobs",
+                content=b"x" * 2048,
+                headers={"Content-Type": "application/json"},
+            )
+            assert resp.status_code == 413
+            assert resp.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+        finally:
+            get_settings.cache_clear()

@@ -1535,3 +1535,122 @@ class TestApprovalAndPRServiceTransitions:
         assert "artifacts" not in job.__dict__
         with pytest.raises(PRAuthorizationRequiredError, match="artifacts relationship not loaded"):
             JobStateMachine.transition(job, JobStatus.COMPLETED)
+
+
+class TestPhase1ConcurrencyAndApprovalBinding:
+    """Verify optimistic concurrency control and immutable approval bindings."""
+
+    def test_optimistic_locking_stale_version_raises_stale_state_error(self) -> None:
+        from app.services.workflow_auth import StaleStateError
+
+        job = Job(
+            id=50,
+            issue_url="https://github.com/octocat/Hello-World/issues/50",
+            repo_owner="octocat",
+            repo_name="Hello-World",
+            issue_number=50,
+            status=JobStatus.PENDING,
+            version=2,
+        )
+        with pytest.raises(StaleStateError, match="Concurrent modification"):
+            JobStateMachine.transition(job, JobStatus.FETCHING_ISSUE, expected_version=1)
+
+    async def test_atomic_transition_concurrent_conflict_raises_stale_state_error(
+        self, test_db: async_sessionmaker[AsyncSession]
+    ) -> None:
+        from app.services.workflow_auth import StaleStateError
+
+        job_id = await _seed_job(test_db, status=JobStatus.PENDING)
+        async with test_db() as s1, test_db() as s2:
+            j1 = (await s1.execute(select(Job).where(Job.id == job_id))).scalars().one()
+            j2 = (await s2.execute(select(Job).where(Job.id == job_id))).scalars().one()
+
+            await JobStateMachine.atomic_transition(s1, j1, JobStatus.FETCHING_ISSUE)
+            await s1.commit()
+
+            with pytest.raises(StaleStateError, match="Concurrent modification"):
+                await JobStateMachine.atomic_transition(s2, j2, JobStatus.FETCHING_ISSUE)
+
+    def test_plan_content_tampering_invalidates_approval(self) -> None:
+        from app.services.workflow_auth import compute_plan_content_hash
+
+        plan = Plan(
+            job_id=60,
+            raw_text="Original approved plan",
+            steps=[{"step_number": 1, "description": "Step 1", "file_paths": ["a.py"]}],
+            status="approved",
+            approved_plan_hash=compute_plan_content_hash(
+                "Original approved plan",
+                [{"step_number": 1, "description": "Step 1", "file_paths": ["a.py"]}],
+            ),
+        )
+        job = Job(
+            id=60,
+            issue_url="https://github.com/octocat/Hello-World/issues/60",
+            repo_owner="octocat",
+            repo_name="Hello-World",
+            issue_number=60,
+            status=JobStatus.GENERATING_CODE,
+            plan=plan,
+        )
+        WorkflowAuthorizationPolicy.authorize_execution(job)
+
+        # Mutate plan after approval -> must fail closed
+        plan.raw_text = "Tampered plan"
+        with pytest.raises(PlanApprovalRequiredError, match="plan content changed"):
+            WorkflowAuthorizationPolicy.authorize_execution(job)
+
+    def test_base_commit_change_invalidates_approval(self) -> None:
+        from app.services.workflow_auth import compute_plan_content_hash
+
+        plan = Plan(
+            job_id=61,
+            raw_text="Approved plan",
+            steps=[],
+            status="approved",
+            approved_plan_hash=compute_plan_content_hash("Approved plan", []),
+            approved_base_commit_sha="aaa111",
+        )
+        job = Job(
+            id=61,
+            issue_url="https://github.com/octocat/Hello-World/issues/61",
+            repo_owner="octocat",
+            repo_name="Hello-World",
+            issue_number=61,
+            status=JobStatus.GENERATING_CODE,
+            base_commit_sha="bbb222",
+            plan=plan,
+        )
+        with pytest.raises(PlanApprovalRequiredError, match="base commit changed"):
+            WorkflowAuthorizationPolicy.authorize_execution(job)
+
+    def test_diff_tampering_invalidates_pr_authorization(self) -> None:
+        from app.services.workflow_auth import compute_diff_hash, compute_plan_content_hash
+
+        plan = Plan(
+            job_id=62,
+            raw_text="Approved plan",
+            steps=[],
+            status="approved",
+            approved_plan_hash=compute_plan_content_hash("Approved plan", []),
+        )
+        job = Job(
+            id=62,
+            issue_url="https://github.com/octocat/Hello-World/issues/62",
+            repo_owner="octocat",
+            repo_name="Hello-World",
+            issue_number=62,
+            status=JobStatus.OPENING_PR,
+            approved_diff_hash=compute_diff_hash("expected-diff"),
+            plan=plan,
+            artifacts=[
+                Artifact(
+                    job_id=62,
+                    artifact_type="test_output",
+                    content="### Test Execution (Attempt 1)\n- **Exit Code**: 0\n#### Output\nok",
+                ),
+                Artifact(job_id=62, artifact_type="diff", content="tampered-diff"),
+            ],
+        )
+        with pytest.raises(PRAuthorizationRequiredError, match="patch diff changed"):
+            WorkflowAuthorizationPolicy.authorize_pr_creation(job)

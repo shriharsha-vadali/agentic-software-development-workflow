@@ -26,15 +26,20 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
 
 from app.execution.runner import ExecutionResult as ExecutionResult
 from app.execution.runner import SandboxRunner
+
+if TYPE_CHECKING:
+    from app.services.git_credentials import AskpassContext
 
 logger = logging.getLogger(__name__)
 
@@ -1286,14 +1291,19 @@ ProcessResult = ExecutionResult
 class GitWorkspaceService:
     """Manages Git version control actions inside an isolated job workspace."""
 
+    DEFAULT_MAX_REPO_BYTES: int = 500 * 1024 * 1024  # 500 MiB
+
     def __init__(
         self,
         runner: SandboxRunner | None = None,
         empty_hooks_dir: Path | None = None,
         process_runner: SecureProcessRunner | None = None,
+        allow_file_transport: bool = False,
     ) -> None:
         self.runner = runner
         self.process_runner = process_runner or SecureProcessRunner()
+        self.allow_file_transport = allow_file_transport
+        self._owns_hooks_dir = empty_hooks_dir is None
 
         if empty_hooks_dir is None:
             try:
@@ -1306,6 +1316,98 @@ class GitWorkspaceService:
         else:
             empty_hooks_dir.mkdir(parents=True, exist_ok=True)
             self.empty_hooks_dir = empty_hooks_dir
+
+    def cleanup(self) -> None:
+        """Remove internally created empty hooks directory."""
+        if self._owns_hooks_dir and self.empty_hooks_dir.exists():
+            shutil.rmtree(self.empty_hooks_dir, ignore_errors=True)
+
+    @staticmethod
+    def validate_clone_url(
+        repo_url: str,
+        expected_host: str = "github.com",
+        allow_file_transport: bool = False,
+    ) -> str:
+        """
+        Validate repository clone URL strictly against HTTPS + expected host policy.
+        Rejects embedded credentials, query strings, fragments, traversal, and insecure schemes.
+        """
+        cleaned = repo_url.strip()
+        if not cleaned or any(c.isspace() for c in cleaned):
+            raise GitServiceError("Repository URL must not be empty or contain whitespace.")
+
+        parsed = urlsplit(cleaned)
+        scheme = parsed.scheme.lower()
+
+        if scheme == "file":
+            if not allow_file_transport:
+                raise GitServiceError(
+                    "Insecure 'file://' transport is prohibited for repository cloning."
+                )
+            return cleaned
+
+        if scheme != "https":
+            raise GitServiceError(
+                f"Unsupported Git transport scheme {scheme!r}. Only 'https' is permitted."
+            )
+
+        if parsed.username is not None or parsed.password is not None:
+            raise GitServiceError("Repository URL must not contain embedded credentials.")
+        if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+            raise GitServiceError("Repository URL must not contain query parameters or fragments.")
+        if ".." in parsed.path or "%" in parsed.path:
+            raise GitServiceError("Repository URL path contains prohibited sequences.")
+
+        host = (parsed.hostname or "").lower()
+        host_with_port = f"{host}:{parsed.port}" if parsed.port is not None else host
+        norm_expected = expected_host.strip().lower()
+        allowed_hosts = {norm_expected}
+        if norm_expected == "github.com":
+            allowed_hosts.add("www.github.com")
+
+        if host not in allowed_hosts and host_with_port not in allowed_hosts:
+            raise GitServiceError(
+                f"Unauthorized repository host {host_with_port!r}. Expected {expected_host!r}."
+            )
+
+        return cleaned
+
+    @staticmethod
+    def _compute_dir_size(path: Path) -> int:
+        """Compute total size in bytes of files under path."""
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                try:
+                    total += (Path(root) / fname).stat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def _build_remote_git_cmd(
+        self,
+        git_args: list[str],
+        *,
+        allow_file: bool = False,
+    ) -> list[str]:
+        """Build a Git command vector with hooks, submodules, and transport locked down."""
+        cmd = [
+            "git",
+            "-c",
+            f"core.hooksPath={self.empty_hooks_dir.as_posix()}",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+        ]
+        if allow_file and self.allow_file_transport:
+            cmd.extend(["-c", "protocol.file.allow=always"])
+        cmd.extend(git_args)
+        return cmd
 
     def _build_git_cmd(self, git_args: list[str]) -> list[str]:
         """
@@ -1421,3 +1523,157 @@ class GitWorkspaceService:
             cwd=workspace_path,
         )
         return fallback_res.stdout if fallback_res.success else ""
+
+    async def get_head_commit_sha(self, workspace_path: Path) -> str:
+        """Return the current HEAD commit SHA in workspace_path."""
+        res = await self._execute_git(["rev-parse", "HEAD"], cwd=workspace_path)
+        if not res.success or not res.stdout.strip():
+            raise GitServiceError(f"Failed to resolve HEAD commit SHA: {res.stderr}")
+        return res.stdout.strip()
+
+    async def get_current_branch(self, workspace_path: Path) -> str:
+        """Return the current branch name in workspace_path."""
+        res = await self._execute_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=workspace_path)
+        if not res.success or not res.stdout.strip():
+            raise GitServiceError(f"Failed to resolve current branch: {res.stderr}")
+        return res.stdout.strip()
+
+    async def clone_repository(
+        self,
+        repo_url: str,
+        workspace_path: Path,
+        askpass_ctx: AskpassContext | None = None,
+        base_branch: str | None = None,
+        expected_host: str = "github.com",
+        timeout: float = 120.0,
+        max_repo_bytes: int = DEFAULT_MAX_REPO_BYTES,
+    ) -> tuple[str, str]:
+        """
+        Clone a repository into workspace_path using SecureProcessRunner and Askpass IPC.
+        Returns (resolved_branch, base_commit_sha).
+        """
+        validated_url = self.validate_clone_url(
+            repo_url,
+            expected_host=expected_host,
+            allow_file_transport=self.allow_file_transport,
+        )
+        is_file_url = validated_url.lower().startswith("file://")
+
+        # Idempotent if already cloned in this workspace
+        if (workspace_path / ".git").exists():
+            resolved_branch = await self.get_current_branch(workspace_path)
+            base_sha = await self.get_head_commit_sha(workspace_path)
+            return resolved_branch, base_sha
+
+        workspace_path.mkdir(parents=True, exist_ok=True)
+        clone_args = ["clone", "--no-tags"]
+        if base_branch:
+            clone_args.extend(["--branch", base_branch])
+        clone_args.extend([validated_url, "."])
+
+        cmd = self._build_remote_git_cmd(clone_args, allow_file=is_file_url)
+        env = askpass_ctx.env_overrides if askpass_ctx is not None else None
+        res = await self.process_runner.run(
+            cmd,
+            cwd=workspace_path,
+            env=env,
+            timeout=timeout,
+        )
+        if not res.success:
+            raise GitServiceError(
+                f"Repository clone failed (exit {res.exit_code}): {res.stderr or res.stdout}"
+            )
+
+        repo_size = self._compute_dir_size(workspace_path)
+        if repo_size > max_repo_bytes:
+            shutil.rmtree(workspace_path, ignore_errors=True)
+            raise GitServiceError(
+                f"Cloned repository size ({repo_size} bytes) exceeds limit "
+                f"({max_repo_bytes} bytes)."
+            )
+
+        resolved_branch = await self.get_current_branch(workspace_path)
+        base_sha = await self.get_head_commit_sha(workspace_path)
+        logger.info(
+            "Cloned repository into %s (branch=%s, base_sha=%s)",
+            workspace_path,
+            resolved_branch,
+            base_sha,
+        )
+        return resolved_branch, base_sha
+
+    async def push_branch(
+        self,
+        workspace_path: Path,
+        branch_name: str,
+        askpass_ctx: AskpassContext | None = None,
+        default_branch: str = "main",
+        timeout: float = 120.0,
+    ) -> str:
+        """
+        Push a feature branch to origin using Askpass IPC and verify the remote SHA.
+        Never force-pushes and never pushes to the default branch.
+        Returns the verified remote commit SHA.
+        """
+        clean_branch = branch_name.strip()
+        if not clean_branch or clean_branch in ("main", "master", default_branch):
+            raise GitServiceError(
+                f"Refusing to push to protected or default branch: {branch_name!r}"
+            )
+
+        local_sha = await self.get_head_commit_sha(workspace_path)
+
+        # Determine if origin uses file:// (only allowed when allow_file_transport=True)
+        remote_res = await self.process_runner.run(
+            self._build_git_cmd(["remote", "get-url", "origin"]),
+            cwd=workspace_path,
+            timeout=15.0,
+        )
+        if not remote_res.success or not remote_res.stdout.strip():
+            raise GitServiceError(f"Failed to resolve 'origin' remote URL: {remote_res.stderr}")
+        origin_url = remote_res.stdout.strip()
+        is_file_url = origin_url.lower().startswith("file://")
+        if is_file_url and not self.allow_file_transport:
+            raise GitServiceError("Refusing to push to 'file://' remote.")
+
+        env = askpass_ctx.env_overrides if askpass_ctx is not None else None
+        push_cmd = self._build_remote_git_cmd(
+            ["push", "-u", "origin", clean_branch],
+            allow_file=is_file_url,
+        )
+        push_res = await self.process_runner.run(
+            push_cmd,
+            cwd=workspace_path,
+            env=env,
+            timeout=timeout,
+        )
+        if not push_res.success:
+            raise GitServiceError(
+                f"Git push failed for branch '{clean_branch}' "
+                f"(exit {push_res.exit_code}): {push_res.stderr or push_res.stdout}"
+            )
+
+        # Verify remote branch and commit SHA match local_sha
+        verify_cmd = self._build_remote_git_cmd(
+            ["ls-remote", "--heads", "origin", f"refs/heads/{clean_branch}"],
+            allow_file=is_file_url,
+        )
+        verify_res = await self.process_runner.run(
+            verify_cmd,
+            cwd=workspace_path,
+            env=env,
+            timeout=30.0,
+        )
+        if not verify_res.success or not verify_res.stdout.strip():
+            raise GitServiceError(
+                f"Remote branch verification failed for '{clean_branch}': {verify_res.stderr}"
+            )
+
+        remote_sha = verify_res.stdout.strip().split()[0]
+        if remote_sha != local_sha:
+            raise GitServiceError(
+                f"Remote SHA mismatch for '{clean_branch}': expected {local_sha}, got {remote_sha}"
+            )
+
+        logger.info("Pushed and verified branch '%s' (SHA: %s)", clean_branch, remote_sha)
+        return remote_sha

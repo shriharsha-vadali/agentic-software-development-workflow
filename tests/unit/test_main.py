@@ -224,3 +224,40 @@ class TestApplicationMetadata:
         async with lifespan(app_a), lifespan(app_b):
             assert app_a.state.orchestrator is not app_b.state.orchestrator
             assert app_a.state.github_client is not app_b.state.github_client
+
+    async def test_health_live_and_ready_endpoints(self, mocker) -> None:
+        """Verify /health/live returns 200 and /health/ready returns 200 or 503 on DB error."""
+        import httpx
+
+        from app.db.session import get_db
+
+        mocker.patch("app.main.init_db", new_callable=AsyncMock)
+        mocker.patch("app.main.dispose_db", new_callable=AsyncMock)
+
+        test_app = create_app()
+        transport = httpx.ASGITransport(app=test_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            live_resp = await ac.get("/health/live")
+            assert live_resp.status_code == 200
+            assert live_resp.json() == {"status": "alive"}
+            assert "X-Correlation-ID" in live_resp.headers
+
+            # Mock healthy DB
+            mock_db_ok = AsyncMock()
+            test_app.dependency_overrides[get_db] = lambda: mock_db_ok
+            ready_ok = await ac.get("/health/ready")
+            assert ready_ok.status_code == 200
+            assert ready_ok.json() == {"status": "ready", "database": "ok", "queue": "ok"}
+
+            # Mock failing DB -> 503 without leaking secrets/URLs
+            mock_db_fail = AsyncMock()
+            mock_db_fail.execute.side_effect = RuntimeError("postgresql://secret@host/db down")
+            test_app.dependency_overrides[get_db] = lambda: mock_db_fail
+            ready_fail = await ac.get("/health/ready")
+            assert ready_fail.status_code == 503
+            assert ready_fail.json() == {
+                "status": "not_ready",
+                "database": "unavailable",
+                "queue": "unknown",
+            }
+            assert "secret" not in ready_fail.text

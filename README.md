@@ -36,12 +36,12 @@ flowchart TD
 |---|---|---|
 | **Web Framework** | FastAPI (async) | High-performance, async-native API framework with automatic OpenAPI docs. |
 | **Validation & Schemas** | Pydantic v2 + Pydantic Settings | Strict data validation, environment variable parsing, and JSON schema generation. |
-| **Persistence & ORM** | SQLAlchemy 2.x (async) | Eager relationship loading, partial unique indexing, and async SQLite via `aiosqlite`. |
+| **Persistence & ORM** | SQLAlchemy 2.x (async) + Alembic | PostgreSQL (`asyncpg`) for production, SQLite (`aiosqlite`) for local dev/testing, Alembic schema migrations, optimistic locking. |
 | **Code Understanding & RAG** | Python `ast` + Custom Hybrid Retriever | AST parsing for functions/classes, keyword weighting, and token-budgeted context formatting. |
 | **LLM Integration** | Async HTTPX Client | Provider-independent architecture with `OpenAILLMClient` and deterministic `MockLLMClient`. |
 | **Git & PR Automation** | GitHub REST API v3 + Git CLI | Branch creation, patch application, unified diff generation, and Pull Request creation. |
 | **Sandboxed Execution** | Subprocess Sandbox Runner | Command whitelisting, environment secret scrubbing, and timeout protection. |
-| **Testing & Quality** | Pytest + pytest-asyncio, Ruff, Mypy | 293 automated tests, 100% strict type annotations, and Ruff lint/formatting compliance. |
+| **Testing & Quality** | Pytest + pytest-asyncio, Ruff, Mypy | 578 automated tests, 100% strict type annotations, and Ruff lint/formatting compliance. |
 
 ---
 
@@ -237,7 +237,7 @@ ALLOW_HOST_EXECUTION=true
 
 ## 7. Running Tests & Quality Verification
 
-All 293 tests run without real GitHub credentials or paid LLM API calls using deterministic mocks:
+All 588 offline tests run without real GitHub credentials or paid LLM API calls using deterministic mocks (1 live PostgreSQL/Redis integration test skips when `INTEGRATION_DATABASE_URL` / `INTEGRATION_REDIS_URL` are unset):
 
 ```bash
 # Run full test suite (unit + integration)

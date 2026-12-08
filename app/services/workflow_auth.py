@@ -12,9 +12,11 @@ Enforces that authenticated requests and direct service invocations cannot bypas
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from app.db.models import Artifact, Job, JobStatus
 
@@ -44,6 +46,25 @@ class PRAuthorizationRequiredError(WorkflowAuthorizationError):
 
 class DuplicateActionError(WorkflowAuthorizationError):
     """Raised when an approval, execution, or PR action is repeated."""
+
+
+class StaleStateError(WorkflowAuthorizationError):
+    """Raised when an optimistic concurrency version conflict is detected."""
+
+
+def compute_plan_content_hash(raw_text: str, steps: list[Any] | None = None) -> str:
+    """Compute canonical SHA-256 hash of a Plan's raw_text and structured steps."""
+    payload = json.dumps(
+        {"raw_text": raw_text, "steps": steps or []},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_diff_hash(diff_text: str) -> str:
+    """Compute canonical SHA-256 hash of a unified diff."""
+    return hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
 
 
 # =============================================================================
@@ -247,6 +268,22 @@ class WorkflowAuthorizationPolicy:
                 f"Cannot execute code generation for Job {job.id}: "
                 "implementation plan has not been approved by a human."
             )
+        if job.plan.approved_plan_hash is not None:
+            current_hash = compute_plan_content_hash(job.plan.raw_text, job.plan.steps)
+            if current_hash != job.plan.approved_plan_hash:
+                raise PlanApprovalRequiredError(
+                    f"Cannot execute code generation for Job {job.id}: "
+                    "plan content changed after approval; renewed approval required."
+                )
+        if (
+            job.plan.approved_base_commit_sha is not None
+            and job.base_commit_sha is not None
+            and job.plan.approved_base_commit_sha != job.base_commit_sha
+        ):
+            raise PlanApprovalRequiredError(
+                f"Cannot execute code generation for Job {job.id}: "
+                "repository base commit changed since plan approval; renewed approval required."
+            )
 
     @classmethod
     def authorize_pr_creation(cls, job: Job) -> None:
@@ -267,13 +304,40 @@ class WorkflowAuthorizationPolicy:
             raise PlanApprovalRequiredError(
                 f"Cannot create PR for Job {job.id}: Plan has not been approved."
             )
-        # Check for duplicate PR creation
+        if job.plan.approved_plan_hash is not None:
+            current_hash = compute_plan_content_hash(job.plan.raw_text, job.plan.steps)
+            if current_hash != job.plan.approved_plan_hash:
+                raise PlanApprovalRequiredError(
+                    f"Cannot create PR for Job {job.id}: "
+                    "approved plan content was modified; renewed approval required."
+                )
+        # Check for duplicate PR creation and artifact bindings when loaded
         artifacts = job.__dict__.get("artifacts")
         if artifacts is not None:
             for art in artifacts:
                 if art.artifact_type == "pr_url":
                     raise DuplicateActionError(
                         f"A Pull Request has already been submitted for Job {job.id}."
+                    )
+            test_arts = [a for a in artifacts if a.artifact_type == "test_output"]
+            if test_arts:
+                latest_test = get_latest_test_output_artifact(artifacts)
+                exit_code = (
+                    extract_test_execution_exit_code(latest_test.content or "")
+                    if latest_test is not None
+                    else None
+                )
+                if exit_code != 0:
+                    raise PRAuthorizationRequiredError(
+                        f"Cannot create PR for Job {job.id}: latest test execution did not pass."
+                    )
+            diff_arts = [a for a in artifacts if a.artifact_type == "diff"]
+            if job.approved_diff_hash is not None and diff_arts:
+                latest_diff_hash = compute_diff_hash(diff_arts[-1].content or "")
+                if latest_diff_hash != job.approved_diff_hash:
+                    raise PRAuthorizationRequiredError(
+                        f"Cannot create PR for Job {job.id}: "
+                        "patch diff changed since test verification."
                     )
 
     @classmethod

@@ -478,3 +478,85 @@ class TestDisposeDb:
         monkeypatch.setattr(session_module, "engine", mock_engine)
         await dispose_db()
         mock_engine.dispose.assert_awaited_once()
+
+
+class TestPhase1DatabaseFoundation:
+    """Verify PostgreSQL config/masking and Alembic migration behavior."""
+
+    def test_mask_database_url_redacts_postgresql_password(self) -> None:
+        from app.db.session import mask_database_url
+
+        raw = "postgresql+asyncpg://appuser:supersecret123@db.internal:5432/agentic"
+        masked = mask_database_url(raw)
+        assert "supersecret123" not in masked
+        assert "appuser:***@" in masked
+        assert "db.internal:5432/agentic" in masked
+
+    def test_build_engine_postgresql_pooling_configuration(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        import app.db.session as session_module
+
+        captured_kwargs: dict[str, object] = {}
+
+        def fake_create_async_engine(url: str, **kwargs: object) -> MagicMock:
+            captured_kwargs.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(session_module, "create_async_engine", fake_create_async_engine)
+        _build_engine("postgresql+asyncpg://u:p@localhost:5432/testdb")
+        assert captured_kwargs["pool_size"] == 10
+        assert captured_kwargs["max_overflow"] == 20
+        assert captured_kwargs["pool_pre_ping"] is True
+        assert captured_kwargs["connect_args"] == {"timeout": 10.0}
+
+    def test_alembic_upgrade_preserves_existing_records(self, tmp_path) -> None:
+        """
+        Upgrading from 0001_initial_schema to 0002_phase1_foundation preserves existing
+        Job/Plan/Artifact rows and populates default version/revision columns.
+        """
+        import sqlite3
+        from pathlib import Path
+
+        from alembic.config import Config
+
+        from alembic import command
+
+        db_path = Path(tmp_path) / "mig_test.db"
+        db_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+        alembic_cfg = Config("alembic.ini")
+        alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+
+        command.upgrade(alembic_cfg, "0001_initial_schema")
+
+        # Seed existing Phase 0 data
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO jobs (issue_url, repo_owner, repo_name, issue_number, status) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("https://github.com/octocat/repo/issues/1", "octocat", "repo", 1, "PENDING"),
+            )
+            conn.commit()
+
+        # Upgrade to Phase 1 head
+        command.upgrade(alembic_cfg, "head")
+
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT id, status, version, base_commit_sha FROM jobs WHERE issue_number = 1"
+            ).fetchone()
+            assert row is not None
+            assert row[1] == "PENDING"
+            assert row[2] == 1
+            assert row[3] is None
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            assert "idempotency_records" in tables
+
+        command.downgrade(alembic_cfg, "base")

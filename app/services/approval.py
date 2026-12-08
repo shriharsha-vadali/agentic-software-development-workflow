@@ -9,6 +9,7 @@ without an explicitly approved implementation plan.
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from typing import Literal
 
 from sqlalchemy import select
@@ -23,6 +24,7 @@ from app.services.workflow_auth import (
     UnauthorizedActionError,
     WorkflowAuthorizationError,
     WorkflowAuthorizationPolicy,
+    compute_plan_content_hash,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,13 +98,21 @@ class PlanApprovalService:
         assert job.plan is not None
 
         if decision == "approved":
+            plan_hash = compute_plan_content_hash(job.plan.raw_text, job.plan.steps)
             job.plan.status = "approved"
-            JobStateMachine.transition(job, JobStatus.GENERATING_CODE)
+            job.plan.content_hash = plan_hash
+            job.plan.approved_plan_hash = plan_hash
+            job.plan.approved_base_commit_sha = job.base_commit_sha
+            job.plan.approved_at = datetime.now(UTC).replace(tzinfo=None)
+            await JobStateMachine.atomic_transition(db, job, JobStatus.GENERATING_CODE)
             logger.info("Human APPROVED plan for Job %d -> transitioned to GENERATING_CODE", job_id)
         elif decision == "rejected":
             job.plan.status = "rejected"
             job.plan.human_feedback = feedback
-            JobStateMachine.transition(job, JobStatus.PLANNING)
+            job.plan.approved_plan_hash = None
+            job.plan.approved_base_commit_sha = None
+            job.plan.approved_at = None
+            await JobStateMachine.atomic_transition(db, job, JobStatus.PLANNING)
             logger.info(
                 "Human REJECTED plan for Job %d -> transitioned to PLANNING for revision", job_id
             )

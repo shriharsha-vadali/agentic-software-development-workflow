@@ -51,8 +51,9 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -71,85 +72,57 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 
+def mask_database_url(url: str) -> str:
+    """Mask any password/credentials in a database URL before logging or diagnostics."""
+    if not url or url.startswith("sqlite"):
+        return url.split("///")[0] if "///" in url else url
+    try:
+        parsed = urlsplit(url)
+        if parsed.password is not None:
+            user = parsed.username or ""
+            host_part = parsed.hostname or ""
+            if parsed.port is not None:
+                host_part = f"{host_part}:{parsed.port}"
+            netloc = f"{user}:***@{host_part}" if user else f"***@{host_part}"
+            return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+        return url
+    except Exception:
+        return "<redacted-db-url>"
+
+
 def _build_engine(database_url: str | None = None) -> AsyncEngine:
     """
-    Create and configure an async SQLAlchemy engine.
-
-    Parameters
-    ----------
-    database_url:
-        Override the URL from settings. Used in tests to inject an
-        in-memory database without touching environment variables.
-        When None, the URL is read from get_settings().database_url.
-
-    Engine options explained
-    ------------------------
-    echo=False
-        When True, SQLAlchemy logs every SQL statement to the standard
-        logger. We tie this to settings.is_debug so SQL logging is
-        controlled by the LOG_LEVEL env var — no code changes needed.
-
-    connect_args={"check_same_thread": False}
-        SQLite only. By default SQLite raises an error when a connection
-        is used from a thread other than the one that created it. asyncio
-        moves work between threads via its thread pool, so we must disable
-        this check. The async driver (aiosqlite) handles thread safety
-        at a higher level.
-
-    pool_pre_ping=True
-        Before reusing a pooled connection, SQLAlchemy sends a lightweight
-        "ping" query. If the connection has gone stale (the DB file was
-        deleted, or a timeout occurred), it discards the connection and
-        opens a fresh one. Prevents mysterious "connection closed" errors
-        after idle periods.
+    Create and configure an async SQLAlchemy engine for SQLite or PostgreSQL.
     """
-    url = database_url or get_settings().database_url
-    is_debug = get_settings().is_debug
+    settings = get_settings()
+    url = database_url or settings.database_url
+    is_debug = settings.is_debug
 
     engine_kwargs: dict[str, Any] = {
         "echo": is_debug,
         "pool_pre_ping": True,
     }
 
-    # SQLite-specific: disable the same-thread check because aiosqlite runs
-    # the connection on a background thread managed by asyncio, not the thread
-    # that called create_async_engine.
     if url.startswith("sqlite"):
         engine_kwargs["connect_args"] = {"check_same_thread": False}
+    elif url.startswith("postgresql+asyncpg://"):
+        engine_kwargs["pool_size"] = settings.db_pool_size
+        engine_kwargs["max_overflow"] = settings.db_max_overflow
+        engine_kwargs["pool_timeout"] = settings.db_pool_timeout_seconds
+        engine_kwargs["connect_args"] = {"timeout": settings.db_connect_timeout_seconds}
 
     engine = create_async_engine(url, **engine_kwargs)
 
-    # -------------------------------------------------------------------------
-    # SQLite foreign key enforcement
-    # -------------------------------------------------------------------------
-    # This event fires on every new raw DBAPI connection that the pool creates.
-    # We use the synchronous "connect" event (not the async one) because DBAPI
-    # connections are always synchronous at the lowest level — aiosqlite wraps
-    # them in a thread, but the PRAGMA itself is a synchronous operation.
     if url.startswith("sqlite"):
 
         @event.listens_for(engine.sync_engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
-            """
-            Enable FK constraints for every new SQLite connection.
-
-            Why sync_engine?
-            create_async_engine wraps a standard Engine inside an AsyncEngine.
-            SQLAlchemy's event system works on the underlying sync Engine;
-            we access it via .sync_engine.
-
-            Why PRAGMA in the event instead of in init_db?
-            The PRAGMA must be run on every *connection*, not once per session.
-            When connections are pooled, a recycled connection has forgotten the
-            PRAGMA set by its previous user. The event listener fires for each
-            new DBAPI connection, so it cannot be missed.
-            """
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
             logger.debug("SQLite PRAGMA foreign_keys=ON applied to new connection")
 
-    logger.info("Database engine created: %s", url.split("///")[0])  # log scheme only
+    logger.info("Database engine created: %s", mask_database_url(url))
     return engine
 
 
@@ -189,32 +162,35 @@ AsyncSessionLocal: async_sessionmaker[AsyncSession] = async_sessionmaker(
 
 async def init_db() -> None:
     """
-    Create all database tables defined in app/db/models.py.
-
-    Called once during application startup (registered in the FastAPI
-    lifespan context manager in app/main.py).
-
-    How it works
-    ------------
-    Base.metadata.create_all() compares the ORM model definitions against
-    the actual database schema. For each table that does not exist, it issues
-    a CREATE TABLE statement. Tables that already exist are left untouched
-    (checkfirst=True is the default).
-
-    Important: this is NOT a migration tool. It cannot alter existing
-    columns, rename tables, or drop columns. For schema migrations, Phase 3
-    will introduce Alembic. For now, dropping and recreating the database
-    file is the upgrade path during development.
-
-    Why run_sync?
-    Base.metadata.create_all() is a synchronous SQLAlchemy operation (it
-    was written before async support existed). To run it on an async engine
-    we must use conn.run_sync(), which executes the synchronous function in
-    the same thread pool that aiosqlite uses — keeping the event loop free.
+    Initialize database schema in development/testing, or validate connectivity
+    in production (where Alembic migrations manage the schema).
     """
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    logger.info("Database tables verified / created")
+    settings = get_settings()
+    should_create = (
+        settings.auto_create_tables
+        if settings.auto_create_tables is not None
+        else settings.environment != "production"
+    )
+    if should_create:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        logger.info("Database tables verified / created")
+    else:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        logger.info("Production database connectivity verified (Alembic-managed schema)")
+
+
+async def check_db_health(db_engine: AsyncEngine | None = None) -> bool:
+    """Execute a lightweight connectivity check against the database."""
+    target_engine = db_engine or engine
+    try:
+        async with target_engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return True
+    except Exception as exc:
+        logger.warning("Database health check failed: %s", exc)
+        return False
 
 
 async def dispose_db() -> None:
