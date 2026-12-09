@@ -290,8 +290,9 @@ class GitAskpassSession(AbstractAsyncContextManager[AskpassContext]):
         assert self._temp_dir is not None
         helper_file = self._temp_dir / f"askpass_{secrets.token_hex(8)}.py"
 
-        # Ephemeral Python helper script
+        # Ephemeral Python helper script (shebang required for POSIX direct execution)
         script_content = (
+            f"#!{sys.executable}\n"
             "import os, sys, socket\n"
             "try:\n"
             "    prompt = ' '.join(sys.argv[1:]) if len(sys.argv) > 1 else ''\n"
