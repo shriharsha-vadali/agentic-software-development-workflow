@@ -485,20 +485,22 @@ async def test_live_docker_sandbox_isolation_when_enabled(
     assert await backend.is_docker_available()
 
     script = (
-        "import os, socket; "
-        "assert os.getuid() == 1000, f'uid={os.getuid()}'; "
-        "assert 'GITHUB_TOKEN' not in os.environ; "
-        "assert 'LLM_API_KEY' not in os.environ; "
+        "import os, socket\n"
+        "assert os.getuid() == 1000, f'uid={os.getuid()}'\n"
+        "assert 'GITHUB_TOKEN' not in os.environ\n"
+        "assert 'LLM_API_KEY' not in os.environ\n"
         "try:\n"
-        "  open('/etc/docker_ro_test', 'w').write('x')\n"
-        "  raise AssertionError('root filesystem should be read-only')\n"
-        "except OSError: pass\n"
+        "    open('/etc/docker_ro_test', 'w').write('x')\n"
+        "    raise AssertionError('root filesystem should be read-only')\n"
+        "except OSError:\n"
+        "    pass\n"
         "try:\n"
-        "  socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
-        "  raise AssertionError('network should be disabled')\n"
-        "except OSError: pass\n"
+        "    socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
+        "    raise AssertionError('network should be disabled')\n"
+        "except OSError:\n"
+        "    pass\n"
         "open('/workspace/ok.txt', 'w').write('ok')\n"
-        "print('DOCKER_SANDBOX_OK')"
+        "print('DOCKER_SANDBOX_OK')\n"
     )
     res = await backend.run(
         cmd_args=["python", "-c", script],

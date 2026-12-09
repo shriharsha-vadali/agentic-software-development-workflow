@@ -20,6 +20,7 @@ import os
 import shutil
 import socket
 import ssl
+import sys
 import threading
 from collections.abc import Generator
 from pathlib import Path
@@ -546,12 +547,12 @@ class TestHttpsAskpassIntegration:
 
         async with session as askpass_ctx:
             # Construct Git command vector enforcing TLS verification via ca_cert_path
+            ssl_args = ["-c", "http.sslBackend=openssl"] if sys.platform == "win32" else []
             cmd = [
                 "git",
                 "-c",
                 "credential.helper=",
-                "-c",
-                "http.sslBackend=openssl",
+                *ssl_args,
                 "-c",
                 f"http.sslCAInfo={ca_cert_path.as_posix()}",
                 "-c",
@@ -604,12 +605,12 @@ class TestHttpsAskpassIntegration:
         )
 
         async with session as askpass_ctx:
+            ssl_args = ["-c", "http.sslBackend=openssl"] if sys.platform == "win32" else []
             cmd = [
                 "git",
                 "-c",
                 "credential.helper=",
-                "-c",
-                "http.sslBackend=openssl",
+                *ssl_args,
                 "-c",
                 f"http.sslCAInfo={ca_cert_path.as_posix()}",
                 "-c",
@@ -697,12 +698,12 @@ class TestHttpsAskpassIntegration:
         )
 
         async with session as askpass_ctx:
+            ssl_args = ["-c", "http.sslBackend=openssl"] if sys.platform == "win32" else []
             cmd = [
                 "git",
                 "-c",
                 "credential.helper=",
-                "-c",
-                "http.sslBackend=openssl",
+                *ssl_args,
                 "-c",
                 f"http.sslCAInfo={ca_cert_path.as_posix()}",
                 "-c",

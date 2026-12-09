@@ -1463,11 +1463,16 @@ class GitWorkspaceService:
             res = await self._execute_git(["init"], cwd=workspace_path)
             if not res.success:
                 raise GitServiceError(f"Failed to git init workspace: {res.stderr}")
-            # Set local user config so commits succeed in automated environments
+
+        # Ensure local user identity is configured (even on cloned repos in clean CI/containers)
+        name_res = await self._execute_git(["config", "user.name"], cwd=workspace_path)
+        if not name_res.success or not name_res.stdout.strip():
             await self._execute_git(
                 ["config", "user.name", "Agentic Developer Bot"],
                 cwd=workspace_path,
             )
+        email_res = await self._execute_git(["config", "user.email"], cwd=workspace_path)
+        if not email_res.success or not email_res.stdout.strip():
             await self._execute_git(
                 ["config", "user.email", "agent@developer.local"],
                 cwd=workspace_path,
