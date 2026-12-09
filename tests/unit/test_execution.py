@@ -471,6 +471,7 @@ async def test_live_docker_sandbox_isolation_when_enabled(
 
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_live_docker_secret_should_not_leak")
     monkeypatch.setenv("LLM_API_KEY", "sk-live_docker_secret_should_not_leak")
+    tmp_path.chmod(0o777)
 
     backend = DockerExecutionBackend(
         image="python:3.11-slim",
@@ -499,10 +500,11 @@ async def test_live_docker_sandbox_isolation_when_enabled(
         "open('/workspace/ok.txt', 'w').write('ok')\n"
         "print('DOCKER_SANDBOX_OK')"
     )
-    res = await backend.execute(
-        command=["python", "-c", script],
+    res = await backend.run(
+        cmd_args=["python", "-c", script],
         cwd=tmp_path,
         timeout=30.0,
+        env={},
     )
     assert res.exit_code == 0, f"stdout={res.stdout} stderr={res.stderr}"
     assert "DOCKER_SANDBOX_OK" in res.stdout

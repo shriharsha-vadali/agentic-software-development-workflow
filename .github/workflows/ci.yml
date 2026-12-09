@@ -18,7 +18,11 @@ jobs:
       - run: python -m ruff check app/ tests/
       - run: python -m ruff format --check app/ tests/
       - run: python -m mypy app/
-      - run: python -m pytest tests/ -v
+      - run: python -m pytest tests/ -v --tb=short --junitxml=pytest-results.xml
+      - name: Annotate pytest failures
+        if: failure()
+        run: |
+          python -c "import xml.etree.ElementTree as ET, pathlib; p = pathlib.Path('pytest-results.xml'); root = ET.parse(p).getroot() if p.exists() else None; [print(f'::error::{tc.attrib.get(\"classname\")}.{tc.attrib.get(\"name\")}: {(f.attrib.get(\"message\") or \"\").splitlines()[0]}') for tc in (root.findall('.//testcase') if root is not None else []) for f in tc.findall('failure') + tc.findall('error')]"
 
   integration-postgres-redis:
     runs-on: ubuntu-latest
