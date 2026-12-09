@@ -67,3 +67,40 @@ jobs:
           GITHUB_TOKEN: placeholder_token
           LLM_API_KEY: placeholder_key
         run: python -m pytest tests/unit/test_distributed_orchestration.py -v
+
+  integration-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - name: Validate Docker Compose & Build Image
+        run: |
+          docker compose config --quiet
+          docker build -t agentic-workflow:ci .
+          docker pull python:3.11-slim
+      - name: Start Compose Stack & Verify Readiness
+        env:
+          GITHUB_TOKEN: placeholder_token
+          LLM_API_KEY: placeholder_key
+        run: |
+          docker compose up -d postgres redis api worker
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health/ready; then
+              echo "API ready"
+              break
+            fi
+            sleep 2
+          done
+          curl -sf http://localhost:8000/health/ready
+          docker compose ps
+      - name: Run Live Docker Sandbox Isolation Test
+        env:
+          INTEGRATION_DOCKER: "1"
+        run: python -m pytest tests/unit/test_execution.py -k test_live_docker_sandbox_isolation_when_enabled -v
+      - name: Teardown Compose Stack
+        if: always()
+        run: docker compose down -v --remove-orphans

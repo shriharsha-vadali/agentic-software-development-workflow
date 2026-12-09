@@ -8,6 +8,7 @@ and the automated repair engine (app/execution/).
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -458,3 +459,51 @@ class TestRepairEngine:
 
         assert result.success is False
         assert result.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_live_docker_sandbox_isolation_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real DockerExecutionBackend security controls when INTEGRATION_DOCKER=1."""
+    if os.environ.get("INTEGRATION_DOCKER") != "1":
+        pytest.skip("Live Docker verification skipped (INTEGRATION_DOCKER != 1).")
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_live_docker_secret_should_not_leak")
+    monkeypatch.setenv("LLM_API_KEY", "sk-live_docker_secret_should_not_leak")
+
+    backend = DockerExecutionBackend(
+        image="python:3.11-slim",
+        network_disabled=True,
+        read_only_rootfs=True,
+        user="1000:1000",
+        memory_limit="256m",
+        cpu_limit="0.5",
+        pids_limit=64,
+    )
+    assert await backend.is_docker_available()
+
+    script = (
+        "import os, socket; "
+        "assert os.getuid() == 1000, f'uid={os.getuid()}'; "
+        "assert 'GITHUB_TOKEN' not in os.environ; "
+        "assert 'LLM_API_KEY' not in os.environ; "
+        "try:\n"
+        "  open('/etc/docker_ro_test', 'w').write('x')\n"
+        "  raise AssertionError('root filesystem should be read-only')\n"
+        "except OSError: pass\n"
+        "try:\n"
+        "  socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
+        "  raise AssertionError('network should be disabled')\n"
+        "except OSError: pass\n"
+        "open('/workspace/ok.txt', 'w').write('ok')\n"
+        "print('DOCKER_SANDBOX_OK')"
+    )
+    res = await backend.execute(
+        command=["python", "-c", script],
+        cwd=tmp_path,
+        timeout=30.0,
+    )
+    assert res.exit_code == 0, f"stdout={res.stdout} stderr={res.stderr}"
+    assert "DOCKER_SANDBOX_OK" in res.stdout
+    assert (tmp_path / "ok.txt").read_text(encoding="utf-8") == "ok"

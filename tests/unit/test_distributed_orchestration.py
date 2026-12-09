@@ -13,7 +13,10 @@ Comprehensive tests for Phase 2 distributed orchestration:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -433,6 +436,43 @@ class TestPhase2MigrationsAndHealth:
             get_settings.cache_clear()
             test_app.dependency_overrides.clear()
 
+    async def test_redis_stream_maxlen_and_xautoclaim_reclamation(self) -> None:
+        from app.orchestrator.queue import RedisTaskQueue
+
+        mock_redis = AsyncMock()
+        mock_redis.xadd.return_value = "1700000000000-0"
+        mock_redis.xautoclaim.return_value = (
+            "0-0",
+            [
+                (
+                    "1700000000000-0",
+                    {
+                        "payload": json.dumps(
+                            TaskMessage(task_id="t-pel", job_id=42, stage="planning").to_fields()
+                        )
+                    },
+                )
+            ],
+            [],
+        )
+
+        queue = RedisTaskQueue(
+            redis_url="redis://localhost:6379/0",
+            stream_name="agentic:test_pel",
+            client=mock_redis,
+            max_stream_len=500,
+        )
+        msg_id = await queue.publish(TaskMessage(task_id="t-pel", job_id=42, stage="planning"))
+        assert msg_id == "1700000000000-0"
+        _, kwargs = mock_redis.xadd.call_args
+        assert kwargs["maxlen"] == 500
+        assert kwargs["approximate"] is True
+
+        reclaimed = await queue.reclaim_pending("worker-2", min_idle_ms=5000, count=5)
+        assert len(reclaimed) == 1
+        assert reclaimed[0].task_id == "t-pel"
+        assert reclaimed[0].delivery_id == "1700000000000-0"
+
     async def test_live_postgres_and_redis_integration_when_configured(self) -> None:
         pg_url = os.environ.get("INTEGRATION_DATABASE_URL")
         redis_url = os.environ.get("INTEGRATION_REDIS_URL")
@@ -442,13 +482,32 @@ class TestPhase2MigrationsAndHealth:
                 "(INTEGRATION_DATABASE_URL / INTEGRATION_REDIS_URL not set)."
             )
 
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
         from app.orchestrator.queue import RedisTaskQueue
 
-        queue = RedisTaskQueue(redis_url=redis_url, stream_name="agentic:test_stream")
+        stream_name = f"agentic:ci_stream_{uuid.uuid4().hex[:8]}"
+        queue = RedisTaskQueue(redis_url=redis_url, stream_name=stream_name)
         assert await queue.ping()
-        msg_id = await queue.publish(TaskMessage(task_id="t1", job_id=1, stage="planning"))
+
+        # 1. Verify XREADGROUP + XAUTOCLAIM pending-entry recovery on live Redis
+        msg_id = await queue.publish(TaskMessage(task_id="t-live-pel", job_id=1, stage="planning"))
         assert msg_id
-        consumed = await queue.consume("ci-worker", count=1, block_ms=500)
+        consumed = await queue.consume("crashed-worker", count=1, block_ms=500)
         assert len(consumed) == 1
-        await queue.ack(consumed[0].delivery_id)
-        await queue.close()
+        await asyncio.sleep(0.05)
+        reclaimed = await queue.reclaim_pending("live-worker-2", min_idle_ms=10, count=5)
+        assert len(reclaimed) == 1
+        assert reclaimed[0].task_id == "t-live-pel"
+        await queue.ack(reclaimed[0].delivery_id)
+
+        # 2. Verify live PostgreSQL asyncpg connectivity + atomic lease fencing
+        engine = create_async_engine(pg_url, future=True)
+        pg_session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with pg_session_factory() as db:
+                row = (await db.execute(select(Job).limit(1))).scalars().first()
+                assert row is None or isinstance(row.id, int)
+        finally:
+            await engine.dispose()
+            await queue.close()

@@ -130,6 +130,14 @@ class WorkerExecutor:
             await db.commit()
             await TaskDispatcher.publish_pending_outbox(db, self.task_queue)
 
+        reclaimed_msgs = await self.task_queue.reclaim_pending(
+            consumer_name=self.worker_id,
+            min_idle_ms=max(1000, int(self.lease_seconds * 1000)),
+            count=self.concurrency,
+        )
+        for rmsg in reclaimed_msgs:
+            await self.process_message(rmsg)
+
     async def process_message(self, msg: TaskMessage) -> None:
         """
         Process a single TaskMessage with strict authorization verification,

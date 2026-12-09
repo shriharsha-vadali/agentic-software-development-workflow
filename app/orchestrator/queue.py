@@ -75,6 +75,12 @@ class TaskQueueBackend(ABC):
     async def ack(self, delivery_id: str) -> None:
         """Acknowledge successful processing/handling of a delivered message."""
 
+    async def reclaim_pending(
+        self, consumer_name: str, min_idle_ms: int = 60_000, count: int = 10
+    ) -> list[TaskMessage]:
+        """Reclaim abandoned pending messages that have exceeded `min_idle_ms`."""
+        return []
+
     @abstractmethod
     async def ping(self) -> bool:
         """Check queue backend connectivity."""
@@ -149,6 +155,7 @@ class RedisTaskQueue(TaskQueueBackend):
         stream_name: str = "agentic:tasks",
         consumer_group: str = "agentic-workers",
         client: Any = None,
+        max_stream_len: int = 10_000,
     ) -> None:
         self.redis_url = redis_url
         self.stream_name = stream_name
@@ -156,6 +163,7 @@ class RedisTaskQueue(TaskQueueBackend):
         self._external_client = client is not None
         self._client = client
         self._group_initialized = False
+        self.max_stream_len = max_stream_len
 
     async def _get_client(self) -> Any:
         if self._client is None:
@@ -189,7 +197,12 @@ class RedisTaskQueue(TaskQueueBackend):
             client = await self._get_client()
             await self.ensure_group()
             fields = {"payload": json.dumps(message.to_fields())}
-            msg_id = await client.xadd(self.stream_name, fields)
+            msg_id = await client.xadd(
+                self.stream_name,
+                fields,
+                maxlen=self.max_stream_len,
+                approximate=True,
+            )
             return str(msg_id)
         except TaskQueueError:
             raise
@@ -225,6 +238,33 @@ class RedisTaskQueue(TaskQueueBackend):
             await client.xack(self.stream_name, self.consumer_group, delivery_id)
         except Exception as exc:
             raise TaskQueueError(f"Redis ack failed: {exc}") from exc
+
+    async def reclaim_pending(
+        self, consumer_name: str, min_idle_ms: int = 60_000, count: int = 10
+    ) -> list[TaskMessage]:
+        """Reclaim idle pending entries from crashed consumers using Redis XAUTOCLAIM."""
+        try:
+            client = await self._get_client()
+            await self.ensure_group()
+            resp = await client.xautoclaim(
+                name=self.stream_name,
+                groupname=self.consumer_group,
+                consumername=consumer_name,
+                min_idle_time=min_idle_ms,
+                start_id="0-0",
+                count=count,
+            )
+            entries = resp[1] if isinstance(resp, (tuple, list)) and len(resp) >= 2 else []
+            results: list[TaskMessage] = []
+            for msg_id, raw_fields in entries:
+                if not raw_fields:
+                    continue
+                payload_str = raw_fields.get("payload")
+                parsed = json.loads(payload_str) if payload_str else raw_fields
+                results.append(TaskMessage.from_fields(parsed, delivery_id=str(msg_id)))
+            return results
+        except Exception as exc:
+            raise TaskQueueError(f"Redis reclaim_pending failed: {exc}") from exc
 
     async def ping(self) -> bool:
         try:

@@ -237,7 +237,7 @@ ALLOW_HOST_EXECUTION=true
 
 ## 7. Running Tests & Quality Verification
 
-All 588 offline tests run without real GitHub credentials or paid LLM API calls using deterministic mocks (1 live PostgreSQL/Redis integration test skips when `INTEGRATION_DATABASE_URL` / `INTEGRATION_REDIS_URL` are unset):
+All 589 offline tests run without real GitHub credentials or paid LLM API calls using deterministic mocks (2 live infrastructure integration tests skip locally when `INTEGRATION_DATABASE_URL`/`INTEGRATION_REDIS_URL` or `INTEGRATION_DOCKER=1` are unset, and run in GitHub Actions CI):
 
 ```bash
 # Run full test suite (unit + integration)

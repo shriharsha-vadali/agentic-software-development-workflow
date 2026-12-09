@@ -493,526 +493,547 @@ if sys.platform == "win32":
     kernel32.DeleteProcThreadAttributeList.argtypes = [wintypes.LPVOID]
     kernel32.DeleteProcThreadAttributeList.restype = None
 
+    def _is_valid_handle(h: Any) -> bool:
+        """Return True if h is a valid non-null, non-invalid Win32 handle."""
+        if h is None:
+            return False
+        val = getattr(h, "value", h)
+        if val is None or val == 0 or val == -1 or val == 0xFFFFFFFFFFFFFFFF:
+            return False
+        return True
 
-def _is_valid_handle(h: Any) -> bool:
-    """Return True if h is a valid non-null, non-invalid Win32 handle."""
-    if h is None:
-        return False
-    val = getattr(h, "value", h)
-    if val is None or val == 0 or val == -1 or val == 0xFFFFFFFFFFFFFFFF:
-        return False
-    return True
-
-
-class WindowsJobRunner:
-    """
-    Windows process runner providing complete Job Object containment.
-
-    Guarantees:
-    - Creates the process suspended via CREATE_SUSPENDED.
-    - Restricts handle inheritance strictly using STARTUPINFOEXW and
-      PROC_THREAD_ATTRIBUTE_HANDLE_LIST (does not leak parent handles).
-    - Passes a mutable Unicode command-line buffer to CreateProcessW.
-    - Creates and configures a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-    - Assigns the suspended process to the Job Object before resuming execution.
-    - If Job Object assignment fails, terminates the suspended process and fails closed.
-    - Resumes the primary thread only after successful assignment.
-    - Bounded stream draining ensures descendants holding pipes open do not block execution.
-    - On timeout/cancellation: invokes TerminateJobObject and verifies ActiveProcesses == 0.
-    - Concurrently drains stdout and stderr with BoundedStreamDrainer.
-    - Closes all native handles reliably on every exit path.
-    """
-
-    def __init__(self) -> None:
-        if sys.platform != "win32":
-            raise ProcessRunnerError("WindowsJobRunner is only supported on Windows")
-
-    def _close_handle(self, handle: Any) -> None:
-        """Safely close a native Win32 handle."""
-        if _is_valid_handle(handle):
-            try:
-                kernel32.CloseHandle(handle)
-            except Exception:
-                pass
-
-    def _create_job_object(self) -> Any:
-        """Create a Windows Job Object configured with kill-on-close."""
-        h_job = kernel32.CreateJobObjectW(None, None)
-        if not _is_valid_handle(h_job):
-            err = kernel32.GetLastError()
-            raise ProcessRunnerError(f"CreateJobObjectW failed with error code {err}")
-
-        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        res = kernel32.SetInformationJobObject(
-            h_job,
-            JobObjectExtendedLimitInformation,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-        if not res:
-            err = kernel32.GetLastError()
-            self._close_handle(h_job)
-            raise ProcessRunnerError(f"SetInformationJobObject failed with error code {err}")
-
-        return h_job
-
-    def _create_pipes(self) -> tuple[Any, Any, Any, Any, Any]:
+    class WindowsJobRunner:
         """
-        Create inheritable anonymous pipes for stdout and stderr and a NUL handle for stdin.
-        Checks every Win32 API result and fails closed, cleaning up any previously
-        allocated handles if any step fails.
+        Windows process runner providing complete Job Object containment.
+
+        Guarantees:
+        - Creates the process suspended via CREATE_SUSPENDED.
+        - Restricts handle inheritance strictly using STARTUPINFOEXW and
+          PROC_THREAD_ATTRIBUTE_HANDLE_LIST (does not leak parent handles).
+        - Passes a mutable Unicode command-line buffer to CreateProcessW.
+        - Creates and configures a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+        - Assigns the suspended process to the Job Object before resuming execution.
+        - If Job Object assignment fails, terminates the suspended process and fails closed.
+        - Resumes the primary thread only after successful assignment.
+        - Bounded stream draining ensures descendants holding pipes open do not block execution.
+        - On timeout/cancellation: invokes TerminateJobObject and verifies ActiveProcesses == 0.
+        - Concurrently drains stdout and stderr with BoundedStreamDrainer.
+        - Closes all native handles reliably on every exit path.
         """
-        sa = SECURITY_ATTRIBUTES()
-        sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
-        sa.bInheritHandle = True
-        sa.lpSecurityDescriptor = None
 
-        h_read_stdout = wintypes.HANDLE()
-        h_write_stdout = wintypes.HANDLE()
-        h_read_stderr = wintypes.HANDLE()
-        h_write_stderr = wintypes.HANDLE()
-        h_nul: Any = None
+        def __init__(self) -> None:
+            if sys.platform != "win32":
+                raise ProcessRunnerError("WindowsJobRunner is only supported on Windows")
 
-        try:
-            # 1. Stdout pipe
-            ok = kernel32.CreatePipe(
-                ctypes.byref(h_read_stdout), ctypes.byref(h_write_stdout), ctypes.byref(sa), 0
-            )
-            if (
-                not ok
-                or not _is_valid_handle(h_read_stdout)
-                or not _is_valid_handle(h_write_stdout)
-            ):
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(f"CreatePipe (stdout) failed with error code {err}")
-
-            ok = kernel32.SetHandleInformation(h_read_stdout, HANDLE_FLAG_INHERIT, 0)
-            if not ok:
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(
-                    f"SetHandleInformation (stdout read) failed with error {err}"
-                )
-
-            # 2. Stderr pipe
-            ok = kernel32.CreatePipe(
-                ctypes.byref(h_read_stderr), ctypes.byref(h_write_stderr), ctypes.byref(sa), 0
-            )
-            if (
-                not ok
-                or not _is_valid_handle(h_read_stderr)
-                or not _is_valid_handle(h_write_stderr)
-            ):
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(f"CreatePipe (stderr) failed with error code {err}")
-
-            ok = kernel32.SetHandleInformation(h_read_stderr, HANDLE_FLAG_INHERIT, 0)
-            if not ok:
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(
-                    f"SetHandleInformation (stderr read) failed with error {err}"
-                )
-
-            # 3. NUL device for stdin
-            h_nul = kernel32.CreateFileW(
-                "NUL",
-                GENERIC_READ,
-                FILE_SHARE_READ,
-                ctypes.byref(sa),
-                OPEN_EXISTING,
-                0,
-                None,
-            )
-            if not _is_valid_handle(h_nul):
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(f"CreateFileW ('NUL') failed with error code {err}")
-
-            return h_read_stdout, h_write_stdout, h_read_stderr, h_write_stderr, h_nul
-
-        except Exception:
-            self._close_handle(h_read_stdout)
-            self._close_handle(h_write_stdout)
-            self._close_handle(h_read_stderr)
-            self._close_handle(h_write_stderr)
-            self._close_handle(h_nul)
-            raise
-
-    def _create_handle_list_attribute(self, handles: list[Any]) -> tuple[wintypes.LPVOID, Any]:
-        """
-        Allocate and configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST to restrict
-        handle inheritance strictly to the specified handles.
-        Returns (lp_attr_list, backing_buffers). Caller must keep backing_buffers
-        alive until after DeleteProcThreadAttributeList is called.
-        """
-        size = ctypes.c_size_t(0)
-        # Sizing call: lpAttributeList=None returns FALSE, size populated
-        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
-        if size.value <= 0:
-            err = kernel32.GetLastError()
-            raise ProcessRunnerError(
-                f"InitializeProcThreadAttributeList returned invalid buffer size ({size.value}) "
-                f"with error {err}"
-            )
-
-        attr_buf = (ctypes.c_char * size.value)()
-        lp_attr_list = ctypes.cast(attr_buf, wintypes.LPVOID)
-
-        initialized = False
-        try:
-            ok = kernel32.InitializeProcThreadAttributeList(lp_attr_list, 1, 0, ctypes.byref(size))
-            if not ok:
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(
-                    f"InitializeProcThreadAttributeList failed with error {err}"
-                )
-            initialized = True
-
-            handle_array_type = wintypes.HANDLE * len(handles)
-            handle_array = handle_array_type(*handles)
-
-            ok = kernel32.UpdateProcThreadAttribute(
-                lp_attr_list,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                ctypes.cast(handle_array, wintypes.LPVOID),
-                ctypes.sizeof(handle_array),
-                None,
-                None,
-            )
-            if not ok:
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(f"UpdateProcThreadAttribute failed with error {err}")
-
-            return lp_attr_list, (attr_buf, handle_array)
-        except Exception:
-            if initialized and lp_attr_list:
+        def _close_handle(self, handle: Any) -> None:
+            """Safely close a native Win32 handle."""
+            if _is_valid_handle(handle):
                 try:
-                    kernel32.DeleteProcThreadAttributeList(lp_attr_list)
+                    kernel32.CloseHandle(handle)
                 except Exception:
                     pass
-            raise
 
-    async def _verify_active_processes_zero(self, h_job: Any, timeout_seconds: float = 5.0) -> None:
-        """
-        Poll QueryInformationJobObject until ActiveProcesses == 0.
-        Raises ProcessContainmentError if the count remains nonzero after deadline
-        or if QueryInformationJobObject fails repeatedly and zero cannot be established.
-        """
-        deadline = time.monotonic() + timeout_seconds
-        acct = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
-        last_error_code: int | None = None
-        consecutive_query_failures = 0
-        total_queries = 0
+        def _create_job_object(self) -> Any:
+            """Create a Windows Job Object configured with kill-on-close."""
+            h_job = kernel32.CreateJobObjectW(None, None)
+            if not _is_valid_handle(h_job):
+                err = kernel32.GetLastError()
+                raise ProcessRunnerError(f"CreateJobObjectW failed with error code {err}")
 
-        while time.monotonic() < deadline:
-            total_queries += 1
-            res = kernel32.QueryInformationJobObject(
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            res = kernel32.SetInformationJobObject(
                 h_job,
-                JobObjectBasicAccountingInformation,
-                ctypes.byref(acct),
-                ctypes.sizeof(acct),
-                None,
+                JobObjectExtendedLimitInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
             )
-            if res != 0:
-                consecutive_query_failures = 0
-                if acct.ActiveProcesses == 0:
-                    return
-            else:
-                consecutive_query_failures += 1
-                last_error_code = kernel32.GetLastError()
+            if not res:
+                err = kernel32.GetLastError()
+                self._close_handle(h_job)
+                raise ProcessRunnerError(f"SetInformationJobObject failed with error code {err}")
 
-            await asyncio.sleep(0.05)
+            return h_job
 
-        # Reached deadline without establishing ActiveProcesses == 0
-        if consecutive_query_failures > 0 and consecutive_query_failures == total_queries:
-            raise ProcessContainmentError(
-                f"QueryInformationJobObject failed repeatedly (error {last_error_code}); "
-                f"cannot establish zero active processes in Job Object"
-            )
+        def _create_pipes(self) -> tuple[Any, Any, Any, Any, Any]:
+            """
+            Create inheritable anonymous pipes for stdout and stderr and a NUL handle for stdin.
+            Checks every Win32 API result and fails closed, cleaning up any previously
+            allocated handles if any step fails.
+            """
+            sa = SECURITY_ATTRIBUTES()
+            sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+            sa.bInheritHandle = True
+            sa.lpSecurityDescriptor = None
 
-        raise ProcessContainmentError(
-            f"Job Object ActiveProcesses count remained nonzero ({acct.ActiveProcesses}) "
-            f"after {timeout_seconds:.1f}s deadline"
-        )
+            h_read_stdout = wintypes.HANDLE()
+            h_write_stdout = wintypes.HANDLE()
+            h_read_stderr = wintypes.HANDLE()
+            h_write_stderr = wintypes.HANDLE()
+            h_nul: Any = None
 
-    async def _wait_for_process(self, h_process: Any, timeout_seconds: float) -> int:
-        """Wait for process completion in bounded polling intervals to support cancellation."""
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ProcessTimeoutError(
-                    f"Process execution timed out after {timeout_seconds} seconds"
+            try:
+                # 1. Stdout pipe
+                ok = kernel32.CreatePipe(
+                    ctypes.byref(h_read_stdout), ctypes.byref(h_write_stdout), ctypes.byref(sa), 0
                 )
-            wait_ms = min(int(remaining * 1000), 200)
-            res = await asyncio.to_thread(kernel32.WaitForSingleObject, h_process, wait_ms)
-            if res == WAIT_OBJECT_0:
-                exit_code = wintypes.DWORD()
-                kernel32.GetExitCodeProcess(h_process, ctypes.byref(exit_code))
-                return int(exit_code.value)
-            elif res == WAIT_TIMEOUT:
-                continue
-            else:
+                if (
+                    not ok
+                    or not _is_valid_handle(h_read_stdout)
+                    or not _is_valid_handle(h_write_stdout)
+                ):
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(f"CreatePipe (stdout) failed with error code {err}")
+
+                ok = kernel32.SetHandleInformation(h_read_stdout, HANDLE_FLAG_INHERIT, 0)
+                if not ok:
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(
+                        f"SetHandleInformation (stdout read) failed with error {err}"
+                    )
+
+                # 2. Stderr pipe
+                ok = kernel32.CreatePipe(
+                    ctypes.byref(h_read_stderr), ctypes.byref(h_write_stderr), ctypes.byref(sa), 0
+                )
+                if (
+                    not ok
+                    or not _is_valid_handle(h_read_stderr)
+                    or not _is_valid_handle(h_write_stderr)
+                ):
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(f"CreatePipe (stderr) failed with error code {err}")
+
+                ok = kernel32.SetHandleInformation(h_read_stderr, HANDLE_FLAG_INHERIT, 0)
+                if not ok:
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(
+                        f"SetHandleInformation (stderr read) failed with error {err}"
+                    )
+
+                # 3. NUL device for stdin
+                h_nul = kernel32.CreateFileW(
+                    "NUL",
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    ctypes.byref(sa),
+                    OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                if not _is_valid_handle(h_nul):
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(f"CreateFileW ('NUL') failed with error code {err}")
+
+                return h_read_stdout, h_write_stdout, h_read_stderr, h_write_stderr, h_nul
+
+            except Exception:
+                self._close_handle(h_read_stdout)
+                self._close_handle(h_write_stdout)
+                self._close_handle(h_read_stderr)
+                self._close_handle(h_write_stderr)
+                self._close_handle(h_nul)
+                raise
+
+        def _create_handle_list_attribute(self, handles: list[Any]) -> tuple[wintypes.LPVOID, Any]:
+            """
+            Allocate and configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST to restrict
+            handle inheritance strictly to the specified handles.
+            Returns (lp_attr_list, backing_buffers). Caller must keep backing_buffers
+            alive until after DeleteProcThreadAttributeList is called.
+            """
+            size = ctypes.c_size_t(0)
+            # Sizing call: lpAttributeList=None returns FALSE, size populated
+            kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+            if size.value <= 0:
                 err = kernel32.GetLastError()
                 raise ProcessRunnerError(
-                    f"WaitForSingleObject failed with code {res} (error {err})"
+                    "InitializeProcThreadAttributeList returned invalid buffer size "
+                    f"({size.value}) with error {err}"
                 )
 
-    async def _cleanup_on_error(
-        self,
-        h_job: Any,
-        h_process: Any,
-        stdout_task: asyncio.Task[None] | None,
-        stderr_task: asyncio.Task[None] | None,
-    ) -> None:
-        """Terminate Job Object, verify active processes reaches 0, and cancel drainers."""
-        containment_exc: Exception | None = None
-        if h_job:
-            try:
-                kernel32.TerminateJobObject(h_job, 1)
-            except Exception as exc:
-                logger.warning("TerminateJobObject failed: %s", exc)
+            attr_buf = (ctypes.c_char * size.value)()
+            lp_attr_list = ctypes.cast(attr_buf, wintypes.LPVOID)
 
+            initialized = False
             try:
-                await self._verify_active_processes_zero(h_job, timeout_seconds=5.0)
-            except Exception as exc:
-                logger.error("Job Object termination verification failed during cleanup: %s", exc)
-                containment_exc = exc
+                ok = kernel32.InitializeProcThreadAttributeList(
+                    lp_attr_list, 1, 0, ctypes.byref(size)
+                )
+                if not ok:
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(
+                        f"InitializeProcThreadAttributeList failed with error {err}"
+                    )
+                initialized = True
 
-        for task in (stdout_task, stderr_task):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                handle_array_type = wintypes.HANDLE * len(handles)
+                handle_array = handle_array_type(*handles)
 
-        if h_process:
-            try:
-                kernel32.WaitForSingleObject(h_process, 1000)
+                ok = kernel32.UpdateProcThreadAttribute(
+                    lp_attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    ctypes.cast(handle_array, wintypes.LPVOID),
+                    ctypes.sizeof(handle_array),
+                    None,
+                    None,
+                )
+                if not ok:
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(f"UpdateProcThreadAttribute failed with error {err}")
+
+                return lp_attr_list, (attr_buf, handle_array)
             except Exception:
-                pass
-
-        if containment_exc is not None:
-            raise containment_exc
-
-    async def run(
-        self,
-        cmd: list[str] | str,
-        cwd: Path,
-        env: dict[str, str] | None = None,
-        timeout: float = 60.0,
-    ) -> ExecutionResult:
-        """
-        Execute command on Windows inside a secure Job Object with suspended-startup containment.
-        """
-        if not cwd.exists():
-            raise FileNotFoundError(f"Working directory does not exist: {cwd}")
-
-        cmd_str = subprocess.list2cmdline(cmd) if isinstance(cmd, list) else cmd
-        # Pass a mutable Unicode command-line buffer to CreateProcessW
-        cmd_buf = ctypes.create_unicode_buffer(cmd_str)
-        start_time = time.monotonic()
-
-        stdout_drainer = BoundedStreamDrainer()
-        stderr_drainer = BoundedStreamDrainer()
-
-        # Build safe environment block (denylist enforced after caller overrides)
-        exec_env = prepare_safe_environment(env)
-        env_str = "\0".join(f"{k}={v}" for k, v in sorted(exec_env.items())) + "\0\0"
-        env_buf = ctypes.create_unicode_buffer(env_str)
-
-        h_job: Any = None
-        h_process: Any = None
-        h_thread: Any = None
-        h_read_stdout: Any = None
-        h_write_stdout: Any = None
-        h_read_stderr: Any = None
-        h_write_stderr: Any = None
-        h_nul: Any = None
-        lp_attr_list: wintypes.LPVOID | None = None
-        _attr_buf: Any = None
-
-        stdout_task: asyncio.Task[None] | None = None
-        stderr_task: asyncio.Task[None] | None = None
-
-        try:
-            # 1. Create Job Object
-            h_job = self._create_job_object()
-
-            # 2. Create Pipes (all results verified; fails closed)
-            (
-                h_read_stdout,
-                h_write_stdout,
-                h_read_stderr,
-                h_write_stderr,
-                h_nul,
-            ) = self._create_pipes()
-
-            # 3. Setup attribute list for strict handle inheritance restriction
-            lp_attr_list, _attr_buf = self._create_handle_list_attribute(
-                [h_write_stdout, h_write_stderr, h_nul]
-            )
-
-            # 4. Setup STARTUPINFOEXW and PROCESS_INFORMATION
-            si_ex = STARTUPINFOEXW()
-            si_ex.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
-            si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
-            si_ex.StartupInfo.hStdOutput = h_write_stdout
-            si_ex.StartupInfo.hStdError = h_write_stderr
-            si_ex.StartupInfo.hStdInput = h_nul
-            si_ex.lpAttributeList = lp_attr_list
-
-            pi = PROCESS_INFORMATION()
-
-            # 5. Create suspended process with restricted handle list
-            creation_flags = (
-                CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT
-                | EXTENDED_STARTUPINFO_PRESENT
-            )
-            ok = kernel32.CreateProcessW(
-                None,
-                cmd_buf,
-                None,
-                None,
-                True,
-                creation_flags,
-                env_buf,
-                str(cwd.resolve()),
-                ctypes.byref(si_ex),
-                ctypes.byref(pi),
-            )
-            if not ok:
-                err = kernel32.GetLastError()
-                raise ProcessRunnerError(f"CreateProcessW failed with error code {err}")
-
-            h_process = pi.hProcess
-            h_thread = pi.hThread
-
-            # Close write pipe ends and NUL in parent immediately
-            self._close_handle(h_write_stdout)
-            self._close_handle(h_write_stderr)
-            self._close_handle(h_nul)
-            h_write_stdout = None
-            h_write_stderr = None
-            h_nul = None
-
-            # 6. Assign suspended process to Job Object (FAIL CLOSED if assignment fails)
-            assign_ok = kernel32.AssignProcessToJobObject(h_job, h_process)
-            if not assign_ok:
-                err = kernel32.GetLastError()
-                # Terminate suspended process immediately
-                kernel32.TerminateProcess(h_process, 1)
-                self._close_handle(h_thread)
-                h_thread = None
-                raise WindowsJobAssignmentError(
-                    f"Failed to assign suspended process to Windows Job Object: error {err}"
-                )
-
-            # 7. Resume primary thread
-            resume_res = kernel32.ResumeThread(h_thread)
-            if resume_res == 0xFFFFFFFF or resume_res == -1:
-                err = kernel32.GetLastError()
-                kernel32.TerminateProcess(h_process, 1)
-                self._close_handle(h_thread)
-                h_thread = None
-                raise ProcessRunnerError(f"ResumeThread failed with error {err}")
-
-            # Close thread handle now that process is executing
-            self._close_handle(h_thread)
-            h_thread = None
-
-            # 8. Start concurrent stream draining
-            stdout_task = asyncio.create_task(
-                asyncio.to_thread(stdout_drainer.drain_handle_sync, h_read_stdout.value)
-            )
-            stderr_task = asyncio.create_task(
-                asyncio.to_thread(stderr_drainer.drain_handle_sync, h_read_stderr.value)
-            )
-            h_read_stdout = None
-            h_read_stderr = None
-
-            # 9. Wait for process exit or timeout
-            exit_code = await self._wait_for_process(h_process, timeout)
-
-            # 10. Bounded drainer completion (prevent hanging on descendants holding pipes open)
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(stdout_task, stderr_task),
-                    timeout=3.0,
-                )
-            except TimeoutError:
-                logger.warning(
-                    "Stream drainers timed out after process exit; terminating Job Object"
-                )
-                if h_job:
+                if initialized and lp_attr_list:
                     try:
-                        kernel32.TerminateJobObject(h_job, 1)
+                        kernel32.DeleteProcThreadAttributeList(lp_attr_list)
                     except Exception:
                         pass
-                for t in (stdout_task, stderr_task):
-                    if t is not None and not t.done():
-                        t.cancel()
-                        try:
-                            await t
-                        except (asyncio.CancelledError, Exception):
-                            pass
+                raise
 
-            await self._verify_active_processes_zero(h_job, timeout_seconds=3.0)
+        async def _verify_active_processes_zero(
+            self, h_job: Any, timeout_seconds: float = 5.0
+        ) -> None:
+            """
+            Poll QueryInformationJobObject until ActiveProcesses == 0.
+            Raises ProcessContainmentError if the count remains nonzero after deadline
+            or if QueryInformationJobObject fails repeatedly and zero cannot be established.
+            """
+            deadline = time.monotonic() + timeout_seconds
+            acct = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            last_error_code: int | None = None
+            consecutive_query_failures = 0
+            total_queries = 0
 
-            duration = time.monotonic() - start_time
-            return ExecutionResult(
-                command=cmd_str,
-                exit_code=exit_code,
-                stdout=stdout_drainer.get_text(),
-                stderr=stderr_drainer.get_text(),
-                duration_seconds=round(duration, 3),
+            while time.monotonic() < deadline:
+                total_queries += 1
+                res = kernel32.QueryInformationJobObject(
+                    h_job,
+                    JobObjectBasicAccountingInformation,
+                    ctypes.byref(acct),
+                    ctypes.sizeof(acct),
+                    None,
+                )
+                if res != 0:
+                    consecutive_query_failures = 0
+                    if acct.ActiveProcesses == 0:
+                        return
+                else:
+                    consecutive_query_failures += 1
+                    last_error_code = kernel32.GetLastError()
+
+                await asyncio.sleep(0.05)
+
+            # Reached deadline without establishing ActiveProcesses == 0
+            if consecutive_query_failures > 0 and consecutive_query_failures == total_queries:
+                raise ProcessContainmentError(
+                    f"QueryInformationJobObject failed repeatedly (error {last_error_code}); "
+                    f"cannot establish zero active processes in Job Object"
+                )
+
+            raise ProcessContainmentError(
+                f"Job Object ActiveProcesses count remained nonzero ({acct.ActiveProcesses}) "
+                f"after {timeout_seconds:.1f}s deadline"
             )
 
-        except (ProcessTimeoutError, asyncio.CancelledError, Exception) as exc:
-            cleanup_err: Exception | None = None
-            try:
-                await asyncio.shield(
-                    self._cleanup_on_error(h_job, h_process, stdout_task, stderr_task)
-                )
-            except Exception as c_err:
-                cleanup_err = c_err
-                logger.error(
-                    "Job Object containment failure during cleanup of %s: %s",
-                    type(exc).__name__,
-                    c_err,
-                )
+        async def _wait_for_process(self, h_process: Any, timeout_seconds: float) -> int:
+            """Wait for process completion in bounded polling intervals to support cancellation."""
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProcessTimeoutError(
+                        f"Process execution timed out after {timeout_seconds} seconds"
+                    )
+                wait_ms = min(int(remaining * 1000), 200)
+                res = await asyncio.to_thread(kernel32.WaitForSingleObject, h_process, wait_ms)
+                if res == WAIT_OBJECT_0:
+                    exit_code = wintypes.DWORD()
+                    kernel32.GetExitCodeProcess(h_process, ctypes.byref(exit_code))
+                    return int(exit_code.value)
+                elif res == WAIT_TIMEOUT:
+                    continue
+                else:
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(
+                        f"WaitForSingleObject failed with code {res} (error {err})"
+                    )
 
-            if cleanup_err is not None:
-                # If timeout or cancellation, chain containment failure so original failure
-                # is preserved on __cause__ while containment failure is surfaced
-                if isinstance(exc, (ProcessTimeoutError, asyncio.CancelledError)):
-                    exc_name = type(exc).__name__
-                    raise ProcessContainmentError(
-                        f"Job Object containment verification failed during "
-                        f"{exc_name} cleanup: {cleanup_err}"
-                    ) from exc
-                raise cleanup_err from exc
-            raise
-
-        finally:
-            if lp_attr_list:
+        async def _cleanup_on_error(
+            self,
+            h_job: Any,
+            h_process: Any,
+            stdout_task: asyncio.Task[None] | None,
+            stderr_task: asyncio.Task[None] | None,
+        ) -> None:
+            """Terminate Job Object, verify active processes reaches 0, and cancel drainers."""
+            containment_exc: Exception | None = None
+            if h_job:
                 try:
-                    kernel32.DeleteProcThreadAttributeList(lp_attr_list)
+                    kernel32.TerminateJobObject(h_job, 1)
+                except Exception as exc:
+                    logger.warning("TerminateJobObject failed: %s", exc)
+
+                try:
+                    await self._verify_active_processes_zero(h_job, timeout_seconds=5.0)
+                except Exception as exc:
+                    logger.error(
+                        "Job Object termination verification failed during cleanup: %s", exc
+                    )
+                    containment_exc = exc
+
+            for task in (stdout_task, stderr_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+            if h_process:
+                try:
+                    kernel32.WaitForSingleObject(h_process, 1000)
                 except Exception:
                     pass
-            # Reliably close all native handles
-            self._close_handle(h_thread)
-            self._close_handle(h_process)
-            self._close_handle(h_job)
-            self._close_handle(h_write_stdout)
-            self._close_handle(h_write_stderr)
-            self._close_handle(h_nul)
-            self._close_handle(h_read_stdout)
-            self._close_handle(h_read_stderr)
 
+            if containment_exc is not None:
+                raise containment_exc
+
+        async def run(
+            self,
+            cmd: list[str] | str,
+            cwd: Path,
+            env: dict[str, str] | None = None,
+            timeout: float = 60.0,
+        ) -> ExecutionResult:
+            """
+            Execute command on Windows inside a secure Job Object
+            with suspended-startup containment.
+            """
+            if not cwd.exists():
+                raise FileNotFoundError(f"Working directory does not exist: {cwd}")
+
+            cmd_str = subprocess.list2cmdline(cmd) if isinstance(cmd, list) else cmd
+            # Pass a mutable Unicode command-line buffer to CreateProcessW
+            cmd_buf = ctypes.create_unicode_buffer(cmd_str)
+            start_time = time.monotonic()
+
+            stdout_drainer = BoundedStreamDrainer()
+            stderr_drainer = BoundedStreamDrainer()
+
+            # Build safe environment block (denylist enforced after caller overrides)
+            exec_env = prepare_safe_environment(env)
+            env_str = "\0".join(f"{k}={v}" for k, v in sorted(exec_env.items())) + "\0\0"
+            env_buf = ctypes.create_unicode_buffer(env_str)
+
+            h_job: Any = None
+            h_process: Any = None
+            h_thread: Any = None
+            h_read_stdout: Any = None
+            h_write_stdout: Any = None
+            h_read_stderr: Any = None
+            h_write_stderr: Any = None
+            h_nul: Any = None
+            lp_attr_list: wintypes.LPVOID | None = None
+            _attr_buf: Any = None
+
+            stdout_task: asyncio.Task[None] | None = None
+            stderr_task: asyncio.Task[None] | None = None
+
+            try:
+                # 1. Create Job Object
+                h_job = self._create_job_object()
+
+                # 2. Create Pipes (all results verified; fails closed)
+                (
+                    h_read_stdout,
+                    h_write_stdout,
+                    h_read_stderr,
+                    h_write_stderr,
+                    h_nul,
+                ) = self._create_pipes()
+
+                # 3. Setup attribute list for strict handle inheritance restriction
+                lp_attr_list, _attr_buf = self._create_handle_list_attribute(
+                    [h_write_stdout, h_write_stderr, h_nul]
+                )
+
+                # 4. Setup STARTUPINFOEXW and PROCESS_INFORMATION
+                si_ex = STARTUPINFOEXW()
+                si_ex.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+                si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+                si_ex.StartupInfo.hStdOutput = h_write_stdout
+                si_ex.StartupInfo.hStdError = h_write_stderr
+                si_ex.StartupInfo.hStdInput = h_nul
+                si_ex.lpAttributeList = lp_attr_list
+
+                pi = PROCESS_INFORMATION()
+
+                # 5. Create suspended process with restricted handle list
+                creation_flags = (
+                    CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT
+                )
+                ok = kernel32.CreateProcessW(
+                    None,
+                    cmd_buf,
+                    None,
+                    None,
+                    True,
+                    creation_flags,
+                    env_buf,
+                    str(cwd.resolve()),
+                    ctypes.byref(si_ex),
+                    ctypes.byref(pi),
+                )
+                if not ok:
+                    err = kernel32.GetLastError()
+                    raise ProcessRunnerError(f"CreateProcessW failed with error code {err}")
+
+                h_process = pi.hProcess
+                h_thread = pi.hThread
+
+                # Close write pipe ends and NUL in parent immediately
+                self._close_handle(h_write_stdout)
+                self._close_handle(h_write_stderr)
+                self._close_handle(h_nul)
+                h_write_stdout = None
+                h_write_stderr = None
+                h_nul = None
+
+                # 6. Assign suspended process to Job Object (FAIL CLOSED if assignment fails)
+                assign_ok = kernel32.AssignProcessToJobObject(h_job, h_process)
+                if not assign_ok:
+                    err = kernel32.GetLastError()
+                    # Terminate suspended process immediately
+                    kernel32.TerminateProcess(h_process, 1)
+                    self._close_handle(h_thread)
+                    h_thread = None
+                    raise WindowsJobAssignmentError(
+                        f"Failed to assign suspended process to Windows Job Object: error {err}"
+                    )
+
+                # 7. Resume primary thread
+                resume_res = kernel32.ResumeThread(h_thread)
+                if resume_res == 0xFFFFFFFF or resume_res == -1:
+                    err = kernel32.GetLastError()
+                    kernel32.TerminateProcess(h_process, 1)
+                    self._close_handle(h_thread)
+                    h_thread = None
+                    raise ProcessRunnerError(f"ResumeThread failed with error {err}")
+
+                # Close thread handle now that process is executing
+                self._close_handle(h_thread)
+                h_thread = None
+
+                # 8. Start concurrent stream draining
+                stdout_task = asyncio.create_task(
+                    asyncio.to_thread(stdout_drainer.drain_handle_sync, h_read_stdout.value)
+                )
+                stderr_task = asyncio.create_task(
+                    asyncio.to_thread(stderr_drainer.drain_handle_sync, h_read_stderr.value)
+                )
+                h_read_stdout = None
+                h_read_stderr = None
+
+                # 9. Wait for process exit or timeout
+                exit_code = await self._wait_for_process(h_process, timeout)
+
+                # 10. Bounded drainer completion (prevent hanging on descendants holding pipes open)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(stdout_task, stderr_task),
+                        timeout=3.0,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "Stream drainers timed out after process exit; terminating Job Object"
+                    )
+                    if h_job:
+                        try:
+                            kernel32.TerminateJobObject(h_job, 1)
+                        except Exception:
+                            pass
+                    for t in (stdout_task, stderr_task):
+                        if t is not None and not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except (asyncio.CancelledError, Exception):
+                                pass
+
+                await self._verify_active_processes_zero(h_job, timeout_seconds=3.0)
+
+                duration = time.monotonic() - start_time
+                return ExecutionResult(
+                    command=cmd_str,
+                    exit_code=exit_code,
+                    stdout=stdout_drainer.get_text(),
+                    stderr=stderr_drainer.get_text(),
+                    duration_seconds=round(duration, 3),
+                )
+
+            except (ProcessTimeoutError, asyncio.CancelledError, Exception) as exc:
+                cleanup_err: Exception | None = None
+                try:
+                    await asyncio.shield(
+                        self._cleanup_on_error(h_job, h_process, stdout_task, stderr_task)
+                    )
+                except Exception as c_err:
+                    cleanup_err = c_err
+                    logger.error(
+                        "Job Object containment failure during cleanup of %s: %s",
+                        type(exc).__name__,
+                        c_err,
+                    )
+
+                if cleanup_err is not None:
+                    # If timeout or cancellation, chain containment failure so original failure
+                    # is preserved on __cause__ while containment failure is surfaced
+                    if isinstance(exc, (ProcessTimeoutError, asyncio.CancelledError)):
+                        exc_name = type(exc).__name__
+                        raise ProcessContainmentError(
+                            f"Job Object containment verification failed during "
+                            f"{exc_name} cleanup: {cleanup_err}"
+                        ) from exc
+                    raise cleanup_err from exc
+                raise
+
+            finally:
+                if lp_attr_list:
+                    try:
+                        kernel32.DeleteProcThreadAttributeList(lp_attr_list)
+                    except Exception:
+                        pass
+                # Reliably close all native handles
+                self._close_handle(h_thread)
+                self._close_handle(h_process)
+                self._close_handle(h_job)
+                self._close_handle(h_write_stdout)
+                self._close_handle(h_write_stderr)
+                self._close_handle(h_nul)
+                self._close_handle(h_read_stdout)
+                self._close_handle(h_read_stderr)
+
+else:
+
+    class WindowsJobRunner:
+        """Non-Windows stub raising ProcessRunnerError."""
+
+        def __init__(self) -> None:
+            raise ProcessRunnerError("WindowsJobRunner is only supported on Windows")
+
+        async def run(
+            self,
+            cmd: list[str] | str,
+            cwd: Path,
+            env: dict[str, str] | None = None,
+            timeout: float = 60.0,
+        ) -> ExecutionResult:
+            raise ProcessRunnerError("WindowsJobRunner is only supported on Windows")
 
 # =============================================================================
 # POSIX Process Runner & Process Group Containment

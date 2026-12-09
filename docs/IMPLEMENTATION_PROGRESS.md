@@ -22,7 +22,8 @@
 - `python -m ruff check app/ tests/`: **All checks passed**.
 - `python -m ruff format --check app/ tests/`: **69 files already formatted**.
 - `python -m mypy app/`: **Success: no issues found in 44 source files** (`strict = true`).
-- **Alembic Verification:** `0003_phase2_orchestration` `upgrade head` → `downgrade base` verified on temporary SQLite DB (`test_alembic_0003_upgrade_and_downgrade`). Live PostgreSQL/Redis integration is configured in `.github/workflows/ci.yml` (`postgres:16-alpine` + `redis:7-alpine`).
+- **Alembic Verification:** `0003_phase2_orchestration` `upgrade head` → `downgrade base` verified on temporary SQLite DB (`test_alembic_0003_upgrade_and_downgrade`), and verified against live PostgreSQL 16 in GitHub Actions run `48055008130` (`integration-postgres-redis`: **passed**).
+- **M1 Live Infrastructure & CI Verification (2026-12-09):** Inspected CI run `48055008130` on `602825e` (`integration-postgres-redis` passed; `unit-and-quality` failed on Linux `mypy` in `app/services/git_service.py`). Scoped `WindowsJobRunner` under `if sys.platform == "win32":` so both `mypy app/` and `mypy --platform linux app/` pass (`44` files), added Redis `XAUTOCLAIM` + `maxlen=10_000` retention in `queue.py`/`worker.py`, and added the `integration-docker` job to `.github/workflows/ci.yml`. Full offline suite: `589 passed, 0 failed, 2 skipped` (`65.29s`).
 
 ---
 
